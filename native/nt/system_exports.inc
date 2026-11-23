@@ -2391,7 +2391,8 @@ static constexpr std::string_view ravenhost_exports[]{
 	"RavenFontName","RavenFontOpen","RavenFontOutline","RavenFontRender","RavenFontScan","RavenFontTable",
 	"RavenGamepadRead","RavenGamepadRumble","RavenGrantPath","RavenHostApps","RavenHostOpen","RavenIdentifiers","RavenInputRead","RavenLinkMap","RavenLinkWait","RavenLinkWake","RavenMediaClose","RavenMediaDescribe","RavenMediaFeed","RavenMediaOpen","RavenMediaStart","RavenMediaStream","RavenMediaTake","RavenMediaWanted","RavenMetafileClose","RavenMetafileCreate","RavenNotify","RavenOpenStore","RavenPathCombine","RavenPathWiden","RavenPublishPackage","RavenReadKeyFile","RavenSandboxLog",
 	"RavenSandboxRead","RavenSandboxWrite","RavenShaderRelease","RavenShaderRequest","RavenShaderResult","RavenSnapshotDelete",
-	"RavenSnapshotList","RavenSnapshotRestore","RavenSnapshotTake","RavenTrace","RavenVerifyPackageSignature","RavenWinRTClassLibrary","RavenWmaDecode","RavenWriteKeyFile",
+	"RavenSnapshotList","RavenSnapshotRestore","RavenSnapshotTake","RavenSteamCall","RavenSteamCallbackData","RavenSteamCreateInterface","RavenSteamFreeLastCallback","RavenSteamGetAPICallResult","RavenSteamGetCallback","RavenSteamIsKnownInterface","RavenSteamNotifyMissingInterface","RavenSteamReleaseThreadLocalMemory",
+	"RavenTrace","RavenVerifyPackageSignature","RavenWinRTClassLibrary","RavenWmaDecode","RavenWriteKeyFile",
 };
 static constexpr std::string_view secur32_exports[]{
 	"AcceptSecurityContext","AcquireCredentialsHandleA","AcquireCredentialsHandleW","AddCredentialsA","AddCredentialsW","AddSecurityPackageA",
