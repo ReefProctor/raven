@@ -308,7 +308,8 @@ int main(int count, char **arguments)
 	check(opens(root / "cache/mesa_shader_cache_sf/index", O_WRONLY | O_CREAT),
 		"the confined runtime cannot write Mesa's single-file shader cache");
 	const char *mesa_cache = std::getenv("MESA_SHADER_CACHE_DIR");
-	check(mesa_cache && mesa_cache == (root / "cache").string() && opens(root / "cache/mesa_shader_cache_db/index", O_WRONLY | O_CREAT),
+	check(mesa_cache && mesa_cache == (root / "cache").string() && opens(root / "cache/mesa_shader_cache_db/index", O_WRONLY | O_CREAT) &&
+			opens(root / "cache/mesa_shader_cache_sf/index", O_WRONLY | O_CREAT),
 		"the confined runtime cannot write Mesa's shader cache");
 	check(!opens(root / "cache/nvidia/index", O_WRONLY | O_CREAT) && errno == EACCES, "the confined runtime writes the shader cache the host's programs share");
 	check(!opens(root / "cache/fontconfig/key", O_WRONLY | O_CREAT) && errno == EACCES, "the confined runtime writes through a link at a cache leaf");
