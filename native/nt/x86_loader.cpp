@@ -25,6 +25,16 @@ std::string lowered(std::string text)
 	return text;
 }
 
+bool is_x86_file(const std::filesystem::path &path)
+{
+	std::ifstream file(path, std::ios::binary);
+	uint32_t header = 0;
+	uint16_t machine = 0;
+	file.seekg(0x3c).read(reinterpret_cast<char *>(&header), sizeof(header));
+	file.seekg(std::streamoff(header) + 4).read(reinterpret_cast<char *>(&machine), sizeof(machine));
+	return file && machine == 0x14c;  // IMAGE_FILE_MACHINE_I386
+}
+
 std::vector<uint8_t> read_all(const std::filesystem::path &path)
 {
 	std::ifstream stream(path, std::ios::binary | std::ios::ate);
@@ -81,10 +91,12 @@ std::optional<std::vector<uint8_t>> NativeX86Loader::read_library(const std::str
 				}
 		}
 	const auto resolved = paths.find_library(application_directory + u"\\program.exe", from_utf8(name), false, library_flags);
-	if (!resolved || !resolved->exists || !std::filesystem::is_regular_file(resolved->host)) {
+	const bool fallback = std::find(std::begin(fallback_components), std::end(fallback_components), name) != std::end(fallback_components);
+	// As on Windows, a 64-bit file of the name is not the library a 32-bit program finds.
+	if (!resolved || !resolved->exists || !std::filesystem::is_regular_file(resolved->host) || (fallback && !is_x86_file(resolved->host))) {
 		// The common controls, DirectSound and DirectInput resolve to the runtime's components when the program does not ship its own,
 		// however late it loads them.
-		if (std::find(std::begin(fallback_components), std::end(fallback_components), name) != std::end(fallback_components)) {
+		if (fallback) {
 			const auto component = std::filesystem::read_symlink("/proc/self/exe").parent_path() / "x86" / name;
 			if (std::filesystem::exists(component)) {
 				identity = name;
