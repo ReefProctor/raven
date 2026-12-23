@@ -460,6 +460,17 @@ void register_properties(ApiRegistry &registry, const Nodes &nodes, const std::s
 void register_device_tree_api(ApiRegistry &registry)
 {
 	const auto nodes = std::make_shared<DeviceNodes>();
+	// The system error for an answer of these calls, or the caller's own for an answer that has none.
+	registry.add("CM_MapCrToWin32Err", 2, [](ApiCall &call) {
+		switch (call.u32(0)) {
+		case success: call.ret(0); return;
+		case invalid_pointer: call.ret(1784); return;		// ERROR_INVALID_USER_BUFFER
+		case invalid_flag: call.ret(1004); return;			// ERROR_INVALID_FLAGS
+		case buffer_small: call.ret(122); return;			// ERROR_INSUFFICIENT_BUFFER
+		case no_such_node: case no_such_value: case no_such_interface: call.ret(1168); return;	// ERROR_NOT_FOUND
+		default: call.ret(call.u32(1));
+		}
+	});
 	// The Ex forms name a computer in their last argument, which can only be this one.
 	for (const bool extended : {false, true}) {
 		const std::string end = extended ? "_Ex" : "";

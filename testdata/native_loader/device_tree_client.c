@@ -124,10 +124,21 @@ static int check_display(void)
 	return SetupDiDestroyDeviceInfoList(set) ? 0 : 42;
 }
 
+/* The API set of these calls leads to cfgmgr32.dll. */
+static int check_errors(void)
+{
+	typedef DWORD (WINAPI *map_error)(CONFIGRET, DWORD);
+	map_error map = (map_error)GetProcAddress(LoadLibraryA("api-ms-win-devices-config-l1-1-1.dll"), "CM_MapCrToWin32Err");
+	if (!map || !GetProcAddress(GetModuleHandleA("api-ms-win-devices-config-l1-1-1.dll"), "CM_Get_DevNode_PropertyW"))
+		return 50;
+	return map(CR_SUCCESS, 7) == ERROR_SUCCESS && map(CR_BUFFER_SMALL, 7) == ERROR_INSUFFICIENT_BUFFER && map(CR_NO_SUCH_VALUE, 7) == ERROR_NOT_FOUND &&
+		map(CR_REMOVE_VETOED, 7) == 7 ? 0 : 51;
+}
+
 int raven_entry(void)
 {
 	DWORD count = 0;
 	int failed;
-	(void)((failed = check_tree(&count)) || (failed = check_sets(count)) || (failed = check_interfaces()) || (failed = check_display()));
+	(void)((failed = check_tree(&count)) || (failed = check_sets(count)) || (failed = check_interfaces()) || (failed = check_display()) || (failed = check_errors()));
 	return failed;
 }
