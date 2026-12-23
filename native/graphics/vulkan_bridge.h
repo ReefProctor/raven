@@ -72,6 +72,8 @@ public:
 		std::function<bool(uint64_t window)> shown;
 		// The window system whose surface extension serves the Windows one.
 		HostPlatform platform = HostPlatform::wayland;
+		// The host display connection before any window is shown, for capability queries; optional.
+		std::function<void *()> display{};
 	};
 	void set_surface_source(SurfaceSource value) { surface_source = std::move(value); }
 

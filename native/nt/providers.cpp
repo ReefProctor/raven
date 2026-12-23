@@ -2825,7 +2825,8 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 		[&windows](uint64_t window) { const DesktopScope desktop_scope; windows.release_host_surface(window); },
 		[&windows](uint64_t window) { const DesktopScope desktop_scope; return windows.client_size(window); },
 		[&windows](uint64_t window) { const DesktopScope desktop_scope; return windows.shown(window); },
-		windows.host_platform()};
+		windows.host_platform(),
+		[&windows]() { const DesktopScope desktop_scope; return windows.host_display(); }};
 	vulkan.set_surface_source(surface_source);
 	VulkanPresenter presenter(process, surface_source);
 #endif

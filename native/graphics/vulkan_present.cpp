@@ -2,6 +2,12 @@
 #include "desktop/foreign_surface.h"
 #include "desktop/shared_pixels.h"
 #include "graphics/vulkan_inprocess.h"
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+#include "graphics/wayland_dmabuf.h"
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <wayland-client.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -52,6 +58,11 @@ struct VulkanPresenter::Shown {
 	// The swap chain's present queue in the memory shared with the guest, and its place there.
 	raven_vulkan_ring *ring = nullptr;
 	size_t ring_index = 0;
+	// Host-private read cursor in ring so guest writes to ring->taken cannot desynchronize the presenter.
+	uint32_t host_taken = 0;
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+	std::unique_ptr<WaylandDmabuf::Swapchain> dmabuf;
+#endif
 };
 
 std::span<const std::string_view> VulkanPresenter::doors()
@@ -62,25 +73,47 @@ std::span<const std::string_view> VulkanPresenter::doors()
 
 VulkanPresenter::VulkanPresenter(NativeProcess &process, VulkanBridge::SurfaceSource windows) : process(process), windows(std::move(windows))
 {
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+	const char *env = std::getenv("RAVEN_DMABUF");
+	dmabuf_enabled = env && std::strcmp(env, "1") == 0;
+#endif
 }
 
 VulkanPresenter::~VulkanPresenter()
 {
+	{
+		const std::scoped_lock hold(lock);
+		closing = true;
+	}
 	if (presenting.joinable()) {
-		{
-			const std::lock_guard hold(lock);
-			closing = true;
-		}
 		std::atomic_ref(*reinterpret_cast<uint32_t *>(ring_memory)).fetch_add(1, std::memory_order_release);
 		::syscall(SYS_futex, ring_memory, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
 		presenting.join();
 	}
-	if (ring_memory)
-		::munmap(ring_memory, ring_size());
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+	if (dmabuf_thread.joinable()) {
+		wake_dmabuf_monitor();
+		dmabuf_thread.join();
+	}
+	for (const int fd : deferred_close_fds)
+		::close(fd);
+	deferred_close_fds.clear();
+#endif
 	if (device)
 		vkDeviceWaitIdle(device);
 	for (auto &[number, item] : shown)
 		forget(*item);
+	shown.clear();
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+	for (const int fd : deferred_close_fds)
+		::close(fd);
+	deferred_close_fds.clear();
+	if (dmabuf_wake_efd >= 0)
+		::close(dmabuf_wake_efd);
+	dmabuf.reset();
+#endif
+	if (ring_memory)
+		::munmap(ring_memory, ring_size());
 	if (device)
 		vkDestroyDevice(device, nullptr);
 	if (instance)
@@ -248,6 +281,10 @@ bool VulkanPresenter::open_target(Shown &item)
 	const auto host = windows.create(item.window);
 	if (!host)
 		return false;
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+	if (dmabuf && dmabuf->has_surface(host->surface))
+		return false;
+#endif
 	VkBool32 supported = VK_FALSE;
 	if (create_host_vulkan_surface(instance, *host, item.surface) != VK_SUCCESS ||
 		vkGetPhysicalDeviceSurfaceSupportKHR(physical, family, item.surface, &supported) != VK_SUCCESS || !supported) {
@@ -589,7 +626,44 @@ void VulkanPresenter::serve()
 				if (!ring)
 					continue;
 				std::atomic_ref taken(ring->taken);
-				for (uint32_t done = taken.load(std::memory_order_relaxed); done != std::atomic_ref(ring->queued).load(std::memory_order_acquire);
+				const uint32_t queued = std::atomic_ref(ring->queued).load(std::memory_order_acquire);
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+				if (item->dmabuf) {
+					if (item->dmabuf->frame_pending) {
+						if (windows.shown && !windows.shown(item->window)) {
+							if (item->dmabuf->frame_callback) {
+								wl_callback_destroy(item->dmabuf->frame_callback);
+								item->dmabuf->frame_callback = nullptr;
+							}
+							item->dmabuf->frame_pending = false;
+						} else {
+							continue;
+						}
+					}
+					if (uint32_t(queued - item->host_taken) > RAVEN_VULKAN_RING_ENTRIES) {
+						item->host_taken = queued;
+						taken.store(queued, std::memory_order_release);
+						std::atomic_ref(ring->result).store(VK_ERROR_OUT_OF_DATE_KHR, std::memory_order_release);
+						continue;
+					}
+					while (item->host_taken != queued) {
+						const uint32_t slot = item->host_taken % RAVEN_VULKAN_RING_ENTRIES;
+						const uint32_t entry_image = std::atomic_ref(ring->entries[slot].image).load(std::memory_order_relaxed);
+						const int32_t entry_fd = std::atomic_ref(ring->entries[slot].fd).load(std::memory_order_relaxed);
+						++item->host_taken;
+						taken.store(item->host_taken, std::memory_order_release);
+						const VkResult result = entry_image < item->dmabuf->count ? present_dmabuf(*item, entry_image, entry_fd)
+							: VK_ERROR_SURFACE_LOST_KHR;
+						if (result != VK_SUCCESS)
+							std::atomic_ref(ring->result).store(result, std::memory_order_release);
+						worked = true;
+						if (item->dmabuf->frame_pending)
+							break;
+					}
+					continue;
+				}
+#endif
+				for (uint32_t done = taken.load(std::memory_order_relaxed); done != queued;
 					done = taken.load(std::memory_order_relaxed)) {
 					const auto &entry = ring->entries[done % RAVEN_VULKAN_RING_ENTRIES];
 					const VkResult result = entry.image < item->images.size() ? present(*item, entry.image, entry.fd) : VK_ERROR_SURFACE_LOST_KHR;
@@ -601,20 +675,235 @@ void VulkanPresenter::serve()
 				}
 			}
 			if (!worked)
-				for (auto &[number, item] : shown)
+				for (auto &[number, item] : shown) {
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+					if (item->dmabuf)
+						continue;
+#endif
 					if (item->ring && item->ring->free != item->ring->taken) {
 						settle(*item);
 						release_presents(*item->ring, item->ring->taken);
 					}
+				}
 		}
 		if (!worked)
 			::syscall(SYS_futex, bell, FUTEX_WAIT, rung, nullptr, nullptr, 0);
 	}
 }
 
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+bool VulkanPresenter::init_dmabuf()
+{
+	if (dmabuf)
+		return dmabuf->ready();
+	if (!dmabuf_enabled || windows.platform != HostPlatform::wayland)
+		return false;
+	void *raw_display = windows.display ? windows.display() : nullptr;
+	if (!raw_display)
+		return false;
+	dmabuf = std::make_unique<WaylandDmabuf>();
+	if (!dmabuf->init(static_cast<wl_display *>(raw_display)))
+		return false;
+	dmabuf_wake_efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (dmabuf_wake_efd < 0) {
+		dmabuf.reset();
+		return false;
+	}
+	return true;
+}
+
+void VulkanPresenter::wake_dmabuf_monitor()
+{
+	if (dmabuf_wake_efd < 0)
+		return;
+	const uint64_t one = 1;
+	(void)::write(dmabuf_wake_efd, &one, sizeof one);
+}
+
+uint64_t VulkanPresenter::create_dmabuf(const raven_vulkan_swapchain &record)
+{
+	static const bool traced = std::getenv("RAVEN_TRACE_PRESENT");
+	const auto refused = [&](const char *why) {
+		if (traced)
+			std::fprintf(stderr, "present: dmabuf swap chain of window %llx %ux%u format %u refused: %s\n",
+				(unsigned long long)record.window, record.width, record.height, record.format, why);
+		return uint64_t(0);
+	};
+	if (!dmabuf_enabled || !process.parallel() || windows.platform != HostPlatform::wayland)
+		return refused("dmabuf disabled or unsupported platform");
+	if (!(windows.size && windows.size(record.window)))
+		return refused("window is foreign or missing");
+	if (guest < 0)
+		guest = int(::syscall(SYS_pidfd_open, record.process, 0));
+	if (guest < 0)
+		return refused("cannot open guest pidfd");
+	if (!init_dmabuf())
+		return refused("wayland dmabuf init failed");
+	const char *why = "unknown";
+	auto sc = dmabuf->create_swapchain(next, record, [this](int fd) { return take_descriptor(fd); }, &why);
+	if (!sc)
+		return refused(why);
+	auto item = std::make_unique<Shown>();
+	item->window = record.window;
+	item->format = VkFormat(record.format);
+	item->extent = {record.width, record.height};
+	item->mode = VkPresentModeKHR(record.present_mode);
+	item->dmabuf = std::move(sc);
+	if (traced)
+		std::fprintf(stderr, "present: dmabuf swap chain %llu window %llx %ux%u format %u mod 0x%llx planes %u count %u mode %u\n",
+			(unsigned long long)next, (unsigned long long)record.window, record.width, record.height, record.format,
+			(unsigned long long)record.modifier, record.plane_count, record.count, record.present_mode);
+	shown.emplace(next, std::move(item));
+	return next++;
+}
+
+bool VulkanPresenter::open_dmabuf_target(Shown &item)
+{
+	if (!item.dmabuf)
+		return false;
+	if (item.dmabuf->raw_surface)
+		return true;
+	if (!windows.create || (windows.shown && !windows.shown(item.window)))
+		return false;
+	const auto host = windows.create(item.window);
+	if (!host)
+		return false;
+	return dmabuf->attach_surface(*item.dmabuf, *host);
+}
+
+VkResult VulkanPresenter::present_dmabuf(Shown &item, uint32_t image, int sync)
+{
+	const int descriptor = take_descriptor(sync);
+	const auto size = windows.size ? windows.size(item.window) : std::nullopt;
+	const VkResult answer = size && (size->first != item.extent.width || size->second != item.extent.height) ? VK_ERROR_OUT_OF_DATE_KHR
+		: VK_SUCCESS;
+	if ((sync >= 0 && descriptor < 0) || !open_dmabuf_target(item)) {
+		if (descriptor >= 0)
+			::close(descriptor);
+		WaylandDmabuf::publish_free(*item.dmabuf, image);
+		return answer;
+	}
+	bool wake = false;
+	const VkResult commit_result = dmabuf->commit(*item.dmabuf, image, descriptor, wake);
+	if (wake)
+		wake_dmabuf_monitor();
+	if (commit_result != VK_SUCCESS) {
+		WaylandDmabuf::publish_free(*item.dmabuf, image);
+		return commit_result;
+	}
+	return answer;
+}
+
+void VulkanPresenter::monitor_dmabuf()
+{
+	struct Watch {
+		uint64_t id;
+		uint32_t image;
+		int fd;
+	};
+	std::vector<Watch> watches;
+	std::vector<pollfd> pfds;
+	for (;;) {
+		bool need_wl = false;
+		wl_display *wl_disp = nullptr;
+		wl_event_queue *wl_q = nullptr;
+		watches.clear();
+		pfds.clear();
+		{
+			const std::scoped_lock hold(lock);
+			for (const int fd : deferred_close_fds)
+				::close(fd);
+			deferred_close_fds.clear();
+			if (closing)
+				return;
+			if (dmabuf && dmabuf->ready()) {
+				wl_disp = dmabuf->host_display();
+				wl_q = dmabuf->event_queue();
+				if (wl_disp && wl_q)
+					wl_display_dispatch_queue_pending(wl_disp, wl_q);
+			}
+			pfds.push_back({dmabuf_wake_efd, POLLIN, 0});
+			for (auto &[id, item] : shown) {
+				if (!item->dmabuf)
+					continue;
+				if (item->dmabuf->frame_pending)
+					need_wl = true;
+				for (uint32_t i = 0; i < item->dmabuf->count; ++i)
+					if (item->dmabuf->release_efds[i] >= 0) {
+						watches.push_back({id, i, item->dmabuf->release_efds[i]});
+						pfds.push_back({item->dmabuf->release_efds[i], POLLIN, 0});
+					}
+			}
+		}
+		int wl_pfd_index = -1;
+		bool prepared = false;
+		if (need_wl && wl_disp && wl_q) {
+			if (wl_display_prepare_read_queue(wl_disp, wl_q) == 0) {
+				prepared = true;
+				wl_display_flush(wl_disp);
+				wl_pfd_index = int(pfds.size());
+				pfds.push_back({wl_display_get_fd(wl_disp), POLLIN, 0});
+			} else {
+				const std::scoped_lock hold(lock);
+				if (closing)
+					return;
+				wl_display_dispatch_queue_pending(wl_disp, wl_q);
+				continue;
+			}
+		}
+		const int ready = ::poll(pfds.data(), nfds_t(pfds.size()), -1);
+		if (prepared) {
+			if (ready > 0 && (pfds[wl_pfd_index].revents & POLLIN))
+				wl_display_read_events(wl_disp);
+			else
+				wl_display_cancel_read(wl_disp);
+		}
+		if (ready <= 0)
+			continue;
+		if (pfds[0].revents & POLLIN) {
+			uint64_t val = 0;
+			while (::read(dmabuf_wake_efd, &val, sizeof val) == sizeof val) {
+			}
+		}
+		const std::scoped_lock hold(lock);
+		if (closing)
+			return;
+		if (wl_disp && wl_q)
+			wl_display_dispatch_queue_pending(wl_disp, wl_q);
+		for (size_t k = 0; k < watches.size(); ++k) {
+			if (!(pfds[k + 1].revents & POLLIN))
+				continue;
+			const auto found = shown.find(watches[k].id);
+			if (found != shown.end() && found->second->dmabuf)
+				dmabuf->handle_release_efd(*found->second->dmabuf, watches[k].image);
+		}
+	}
+}
+#endif
+
 // Every object of a swap chain the runtime keeps, once the device is done with them.
 void VulkanPresenter::forget(Shown &item)
 {
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+	if (item.dmabuf) {
+		bool release_host = false;
+		if (dmabuf)
+			dmabuf->destroy_swapchain(*item.dmabuf, deferred_close_fds, release_host);
+		if (release_host && windows.release) {
+			const bool shared = std::any_of(shown.begin(), shown.end(), [&](const auto &entry) {
+				return entry.second.get() != &item && entry.second->window == item.window &&
+					(entry.second->surface || (entry.second->dmabuf && entry.second->dmabuf->raw_surface));
+			});
+			if (!shared)
+				windows.release(item.window);
+		}
+		if (item.ring)
+			ring_used[item.ring_index] = false;
+		item.dmabuf.reset();
+		wake_dmabuf_monitor();
+		return;
+	}
+#endif
 	close_target(item);
 	if (item.mapped)
 		vkUnmapMemory(device, item.readback_memory);
@@ -651,13 +940,51 @@ bool VulkanPresenter::dispatch(std::string_view name)
 		process.return_api(!windows.shown || windows.shown(a[0]));
 		return true;
 	}
+	if (is(RAVEN_VULKAN_DOOR_DMABUF_CAPS)) {
+		raven_vulkan_dmabuf_caps caps{};
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+		if (dmabuf_enabled && process.parallel() && windows.platform == HostPlatform::wayland && windows.size && windows.size(a[0])) {
+			const std::scoped_lock hold(lock);
+			if (init_dmabuf() && dmabuf && dmabuf->ready())
+				dmabuf->fill_caps(uint32_t(a[1]), caps);
+		}
+#endif
+		if (a[2])
+			process.write_alone(a[2], &caps, sizeof caps);
+		process.return_api(caps.eligible);
+		return true;
+	}
 	const std::lock_guard hold(lock);
 	if (is(RAVEN_VULKAN_DOOR_SWAPCHAIN)) {
 		raven_vulkan_swapchain record{};
-		const uint64_t number = process.read_alone(a[0], &record, sizeof record) ? create(record) : 0;
+		uint64_t number = 0;
+		if (process.read_alone(a[0], &record, sizeof record)) {
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+			number = record.dmabuf ? create_dmabuf(record) : create(record);
+#else
+			number = record.dmabuf ? 0 : create(record);
+#endif
+		}
 		if (number) {
-			const uint32_t foreign = shown.at(number)->foreign;
-			const uint64_t ring = attach_ring(*shown.at(number)), places[2]{ring, ring ? ring_guest : 0};
+			auto &item = *shown.at(number);
+			const uint32_t foreign = item.foreign;
+			const uint64_t ring = attach_ring(item), places[2]{ring, ring ? ring_guest : 0};
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+			if (item.dmabuf) {
+				if (!ring) {
+					forget(item);
+					shown.erase(number);
+					process.return_api(0);
+					return true;
+				}
+				item.ring->per_image = 1;
+				item.dmabuf->ring = item.ring;
+				item.dmabuf->bell = reinterpret_cast<uint32_t *>(ring_memory);
+				if (!dmabuf_thread.joinable())
+					dmabuf_thread = std::thread([this] { monitor_dmabuf(); });
+				wake_dmabuf_monitor();
+			}
+#endif
 			process.write_alone(a[0] + offsetof(raven_vulkan_swapchain, foreign), &foreign, sizeof foreign);
 			process.write_alone(a[0] + offsetof(raven_vulkan_swapchain, ring), places, sizeof places);
 		}
@@ -666,19 +993,36 @@ bool VulkanPresenter::dispatch(std::string_view name)
 	}
 	const auto found = shown.find(a[0]);
 	if (is(RAVEN_VULKAN_DOOR_PRESENT) && uint32_t(a[1]) == RAVEN_VULKAN_SETTLE) {
-		if (found != shown.end())
-			settle(*found->second);
+		if (found != shown.end()) {
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+			if (!found->second->dmabuf)
+#endif
+				settle(*found->second);
+		}
 		process.return_api(uint64_t(int64_t(found == shown.end() ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS)));
 		return true;
 	}
 	if (is(RAVEN_VULKAN_DOOR_PRESENT)) {
 		const int sync = int(int64_t(a[2]));
-		process.return_api(uint64_t(int64_t(found == shown.end() || a[1] >= found->second->images.size() ? VK_ERROR_SURFACE_LOST_KHR :
-			present(*found->second, uint32_t(a[1]), sync))));
+		VkResult result = VK_ERROR_SURFACE_LOST_KHR;
+		if (found != shown.end()) {
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+			if (found->second->dmabuf)
+				result = a[1] < found->second->dmabuf->count ? present_dmabuf(*found->second, uint32_t(a[1]), sync) : VK_ERROR_SURFACE_LOST_KHR;
+			else
+#endif
+				result = a[1] < found->second->images.size() ? present(*found->second, uint32_t(a[1]), sync) : VK_ERROR_SURFACE_LOST_KHR;
+		}
+		process.return_api(uint64_t(int64_t(result)));
 		return true;
 	}
 	if (found != shown.end()) {
-		vkQueueWaitIdle(queue);
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+		if (!found->second->dmabuf && queue)
+#else
+		if (queue)
+#endif
+			vkQueueWaitIdle(queue);
 		forget(*found->second);
 		shown.erase(found);
 	}

@@ -1,0 +1,361 @@
+#include "graphics/wayland_dmabuf.h"
+
+#include "linux-dmabuf-v1-server-protocol.h"
+#include "linux-drm-syncobj-v1-server-protocol.h"
+
+#include <wayland-client.h>
+#include <wayland-server.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <dirent.h>
+#include <drm/drm.h>
+#include <drm/drm_fourcc.h>
+#include <fcntl.h>
+#include <string>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+constexpr uint64_t kAdvertisedMod = DRM_FORMAT_MOD_LINEAR;
+constexpr uint64_t kOtherMod = 0x0300000000606014ULL;
+
+struct FormatEntry {
+	uint32_t format;
+	uint32_t pad;
+	uint64_t modifier;
+};
+
+struct MockServer {
+	wl_display *display = nullptr;
+	dev_t render_dev = 0;
+	std::atomic<bool> fail_next_create{false};
+	std::atomic<uint32_t> created_count{0};
+	std::atomic<uint32_t> failed_count{0};
+};
+
+struct ParamsState {
+	MockServer *server = nullptr;
+	std::vector<int> fds;
+	~ParamsState()
+	{
+		for (const int fd : fds)
+			::close(fd);
+	}
+};
+
+void send_feedback(MockServer &server, wl_resource *fb)
+{
+	wl_array dev_arr{};
+	wl_array_init(&dev_arr);
+	void *p = wl_array_add(&dev_arr, sizeof(dev_t));
+	std::memcpy(p, &server.render_dev, sizeof(dev_t));
+	zwp_linux_dmabuf_feedback_v1_send_main_device(fb, &dev_arr);
+
+	const int fd = int(::syscall(SYS_memfd_create, "fmt-table", MFD_CLOEXEC));
+	const FormatEntry entry{DRM_FORMAT_XRGB8888, 0, kAdvertisedMod};
+	[[maybe_unused]] const auto w = ::write(fd, &entry, sizeof entry);
+	zwp_linux_dmabuf_feedback_v1_send_format_table(fb, fd, sizeof entry);
+	::close(fd);
+
+	zwp_linux_dmabuf_feedback_v1_send_tranche_target_device(fb, &dev_arr);
+	wl_array_release(&dev_arr);
+
+	wl_array idx{};
+	wl_array_init(&idx);
+	auto *i0 = static_cast<uint16_t *>(wl_array_add(&idx, sizeof(uint16_t)));
+	*i0 = 0;
+	zwp_linux_dmabuf_feedback_v1_send_tranche_formats(fb, &idx);
+	wl_array_release(&idx);
+	zwp_linux_dmabuf_feedback_v1_send_tranche_flags(fb, 0);
+	zwp_linux_dmabuf_feedback_v1_send_tranche_done(fb);
+	zwp_linux_dmabuf_feedback_v1_send_done(fb);
+}
+
+const struct zwp_linux_dmabuf_feedback_v1_interface kFeedbackIface = {
+	[](wl_client *, wl_resource *res) { wl_resource_destroy(res); },
+};
+
+const struct wl_buffer_interface kBufferIface = {
+	[](wl_client *, wl_resource *res) { wl_resource_destroy(res); },
+};
+
+const struct zwp_linux_buffer_params_v1_interface kParamsIface = {
+	[](wl_client *, wl_resource *res) { wl_resource_destroy(res); },
+	[](wl_client *, wl_resource *res, int32_t fd, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {
+		static_cast<ParamsState *>(wl_resource_get_user_data(res))->fds.push_back(fd);
+	},
+	[](wl_client *client, wl_resource *res, int32_t, int32_t, uint32_t, uint32_t) {
+		auto *st = static_cast<ParamsState *>(wl_resource_get_user_data(res));
+		if (st->server->fail_next_create.load()) {
+			st->server->failed_count.fetch_add(1);
+			zwp_linux_buffer_params_v1_send_failed(res);
+			return;
+		}
+		wl_resource *buf = wl_resource_create(client, &wl_buffer_interface, 1, 0);
+		wl_resource_set_implementation(buf, &kBufferIface, nullptr, nullptr);
+		st->server->created_count.fetch_add(1);
+		zwp_linux_buffer_params_v1_send_created(res, buf);
+	},
+	[](wl_client *, wl_resource *res, uint32_t, int32_t, int32_t, uint32_t, uint32_t) {
+		wl_resource_post_error(res, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_WL_BUFFER, "create_immed must not be used");
+	},
+};
+
+const struct zwp_linux_dmabuf_v1_interface kDmabufIface = {
+	[](wl_client *, wl_resource *res) { wl_resource_destroy(res); },
+	[](wl_client *client, wl_resource *res, uint32_t id) {
+		auto *server = static_cast<MockServer *>(wl_resource_get_user_data(res));
+		wl_resource *p = wl_resource_create(client, &zwp_linux_buffer_params_v1_interface, wl_resource_get_version(res), id);
+		auto *st = new ParamsState{server, {}};
+		wl_resource_set_implementation(p, &kParamsIface, st,
+			[](wl_resource *r) { delete static_cast<ParamsState *>(wl_resource_get_user_data(r)); });
+	},
+	[](wl_client *client, wl_resource *res, uint32_t id) {
+		auto *server = static_cast<MockServer *>(wl_resource_get_user_data(res));
+		wl_resource *fb = wl_resource_create(client, &zwp_linux_dmabuf_feedback_v1_interface, wl_resource_get_version(res), id);
+		wl_resource_set_implementation(fb, &kFeedbackIface, nullptr, nullptr);
+		send_feedback(*server, fb);
+	},
+	[](wl_client *client, wl_resource *res, uint32_t id, wl_resource *) {
+		auto *server = static_cast<MockServer *>(wl_resource_get_user_data(res));
+		wl_resource *fb = wl_resource_create(client, &zwp_linux_dmabuf_feedback_v1_interface, wl_resource_get_version(res), id);
+		wl_resource_set_implementation(fb, &kFeedbackIface, nullptr, nullptr);
+		send_feedback(*server, fb);
+	},
+};
+
+const struct wp_linux_drm_syncobj_timeline_v1_interface kTimelineIface = {
+	[](wl_client *, wl_resource *res) { wl_resource_destroy(res); },
+};
+
+const struct wp_linux_drm_syncobj_surface_v1_interface kSyncSurfaceIface = {
+	[](wl_client *, wl_resource *res) { wl_resource_destroy(res); },
+	[](wl_client *, wl_resource *, wl_resource *, uint32_t, uint32_t) {},
+	[](wl_client *, wl_resource *, wl_resource *, uint32_t, uint32_t) {},
+};
+
+const struct wp_linux_drm_syncobj_manager_v1_interface kSyncMgrIface = {
+	[](wl_client *, wl_resource *res) { wl_resource_destroy(res); },
+	[](wl_client *client, wl_resource *res, uint32_t id, wl_resource *) {
+		wl_resource *s = wl_resource_create(client, &wp_linux_drm_syncobj_surface_v1_interface, wl_resource_get_version(res), id);
+		wl_resource_set_implementation(s, &kSyncSurfaceIface, nullptr, nullptr);
+	},
+	[](wl_client *client, wl_resource *res, uint32_t id, int32_t fd) {
+		::close(fd);
+		wl_resource *tl = wl_resource_create(client, &wp_linux_drm_syncobj_timeline_v1_interface, wl_resource_get_version(res), id);
+		wl_resource_set_implementation(tl, &kTimelineIface, nullptr, nullptr);
+	},
+};
+
+const struct wl_interface kViewporterIface = {
+	"wp_viewporter", 1, 0, nullptr, 0, nullptr,
+};
+
+bool find_timeline_render_node(dev_t &out_dev)
+{
+	DIR *dir = ::opendir("/dev/dri");
+	if (!dir)
+		return false;
+	bool found = false;
+	while (dirent *ent = ::readdir(dir)) {
+		if (std::strncmp(ent->d_name, "renderD", 7) != 0)
+			continue;
+		const std::string path = std::string("/dev/dri/") + ent->d_name;
+		struct stat st{};
+		if (::stat(path.c_str(), &st) != 0 || !S_ISCHR(st.st_mode))
+			continue;
+		const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		drm_get_cap cap{DRM_CAP_SYNCOBJ_TIMELINE, 0};
+		const bool ok = ::ioctl(fd, DRM_IOCTL_GET_CAP, &cap) == 0 && cap.value != 0;
+		::close(fd);
+		if (ok) {
+			out_dev = st.st_rdev;
+			found = true;
+			break;
+		}
+	}
+	::closedir(dir);
+	return found;
+}
+
+int make_memfd(size_t bytes)
+{
+	const int fd = int(::syscall(SYS_memfd_create, "dmabuf-test", MFD_CLOEXEC));
+	if (fd < 0 || ::ftruncate(fd, off_t(bytes)) != 0) {
+		if (fd >= 0)
+			::close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+raven_vulkan_swapchain valid_record(uint32_t width, uint32_t height, uint32_t stride, size_t size)
+{
+	raven_vulkan_swapchain r{};
+	r.window = 1;
+	r.format = VK_FORMAT_B8G8R8A8_UNORM;
+	r.width = width;
+	r.height = height;
+	r.count = 2;
+	r.present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+	r.dmabuf = 1;
+	r.fourcc = DRM_FORMAT_XRGB8888;
+	r.plane_count = 1;
+	r.modifier = kAdvertisedMod;
+	for (uint32_t i = 0; i < r.count; ++i) {
+		r.sizes[i] = size;
+		r.fds[i] = int(i);
+		r.offsets[i][0] = 0;
+		r.strides[i][0] = stride;
+	}
+	return r;
+}
+
+} // namespace
+
+int main()
+{
+	MockServer server;
+	if (!find_timeline_render_node(server.render_dev)) {
+		std::fprintf(stderr, "no /dev/dri/renderD* with timeline syncobj; skipping\n");
+		return 0;
+	}
+	int sv[2]{-1, -1};
+	if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0)
+		return 1;
+	server.display = wl_display_create();
+	wl_global_create(server.display, &zwp_linux_dmabuf_v1_interface, 4, &server,
+		[](wl_client *client, void *data, uint32_t version, uint32_t id) {
+			wl_resource *res = wl_resource_create(client, &zwp_linux_dmabuf_v1_interface, int(version), id);
+			wl_resource_set_implementation(res, &kDmabufIface, data, nullptr);
+		});
+	wl_global_create(server.display, &wp_linux_drm_syncobj_manager_v1_interface, 1, &server,
+		[](wl_client *client, void *data, uint32_t version, uint32_t id) {
+			wl_resource *res = wl_resource_create(client, &wp_linux_drm_syncobj_manager_v1_interface, int(version), id);
+			wl_resource_set_implementation(res, &kSyncMgrIface, data, nullptr);
+		});
+	wl_global_create(server.display, &kViewporterIface, 1, &server,
+		[](wl_client *client, void *, uint32_t version, uint32_t id) {
+			wl_resource_create(client, &kViewporterIface, int(version), id);
+		});
+	wl_client_create(server.display, sv[0]);
+	std::thread loop([&] { wl_display_run(server.display); });
+
+	wl_display *client = wl_display_connect_to_fd(sv[1]);
+	if (!client)
+		return 2;
+
+	int exit_code = 0;
+	{
+		raven::WaylandDmabuf dmabuf;
+		if (!dmabuf.init(client)) {
+			std::fprintf(stderr, "WaylandDmabuf::init failed\n");
+			exit_code = 3;
+		} else {
+			constexpr uint32_t kW = 64, kH = 64, kStride = kW * 4, kSize = kStride * kH;
+			const auto fresh_fd = [&](int) { return make_memfd(kSize); };
+			const char *why = nullptr;
+
+			// 1. Wrong stride: narrower than width * 4 must be rejected before Wayland sees it.
+			auto bad_stride = valid_record(kW, kH, kStride - 4, kSize);
+			if (dmabuf.create_swapchain(1, bad_stride, fresh_fd, &why) != nullptr) {
+				std::fprintf(stderr, "FAIL: narrow stride was accepted\n");
+				exit_code = 10;
+			}
+			// 2. Wrong stride: stride * height + offset exceeds backing fd size.
+			auto huge_stride = valid_record(kW, kH, kStride * 2, kSize);
+			if (dmabuf.create_swapchain(2, huge_stride, fresh_fd, &why) != nullptr) {
+				std::fprintf(stderr, "FAIL: oversized stride was accepted\n");
+				exit_code = 11;
+			}
+			// 3. Wrong offset: offset + stride * height exceeds backing fd size.
+			auto bad_offset = valid_record(kW, kH, kStride, kSize);
+			bad_offset.offsets[0][0] = 64;
+			if (dmabuf.create_swapchain(3, bad_offset, fresh_fd, &why) != nullptr) {
+				std::fprintf(stderr, "FAIL: out-of-bounds offset was accepted\n");
+				exit_code = 12;
+			}
+			// 4. Unadvertised modifier rejected.
+			auto bad_mod = valid_record(kW, kH, kStride, kSize);
+			bad_mod.modifier = kOtherMod;
+			if (dmabuf.create_swapchain(4, bad_mod, fresh_fd, &why) != nullptr) {
+				std::fprintf(stderr, "FAIL: unadvertised modifier was accepted\n");
+				exit_code = 13;
+			}
+			// 5. Invalid plane count rejected.
+			auto bad_planes = valid_record(kW, kH, kStride, kSize);
+			bad_planes.plane_count = 5;
+			if (dmabuf.create_swapchain(5, bad_planes, fresh_fd, &why) != nullptr) {
+				std::fprintf(stderr, "FAIL: invalid plane_count was accepted\n");
+				exit_code = 14;
+			}
+			// 6. Invalid extent (0) rejected.
+			auto bad_extent = valid_record(0, kH, kStride, kSize);
+			if (dmabuf.create_swapchain(6, bad_extent, fresh_fd, &why) != nullptr) {
+				std::fprintf(stderr, "FAIL: zero extent was accepted\n");
+				exit_code = 15;
+			}
+			// 7. Non-seekable pipe fd rejected.
+			auto pipe_rec = valid_record(kW, kH, kStride, kSize);
+			if (dmabuf.create_swapchain(7, pipe_rec, [](int) {
+				int p[2]{-1, -1};
+				if (::pipe2(p, O_CLOEXEC) != 0)
+					return -1;
+				::close(p[1]);
+				return p[0];
+			}, &why) != nullptr) {
+				std::fprintf(stderr, "FAIL: pipe fd was accepted\n");
+				exit_code = 16;
+			}
+			// 8. Compositor sends zwp_linux_buffer_params_v1.failed: must return nullptr WITHOUT killing wl_display.
+			server.fail_next_create.store(true);
+			auto comp_fail = valid_record(kW, kH, kStride, kSize);
+			if (dmabuf.create_swapchain(8, comp_fail, fresh_fd, &why) != nullptr) {
+				std::fprintf(stderr, "FAIL: compositor-failed buffer was accepted\n");
+				exit_code = 17;
+			}
+			if (wl_display_get_error(client) != 0) {
+				std::fprintf(stderr, "FAIL: wl_display disconnected after params.failed (%d)\n", wl_display_get_error(client));
+				exit_code = 18;
+			}
+			// 9. Subsequent valid create on the SAME wl_display must still succeed (connection intact!).
+			server.fail_next_create.store(false);
+			auto good = valid_record(kW, kH, kStride, kSize);
+			auto sc = dmabuf.create_swapchain(9, good, fresh_fd, &why);
+			if (!sc) {
+				std::fprintf(stderr, "FAIL: valid swapchain after params.failed failed: %s\n", why ? why : "unknown");
+				exit_code = 19;
+			} else {
+				std::vector<int> close_fds;
+				bool release_host = false;
+				dmabuf.destroy_swapchain(*sc, close_fds, release_host);
+				for (const int fd : close_fds)
+					::close(fd);
+			}
+			if (wl_display_get_error(client) != 0 || server.failed_count.load() == 0 || server.created_count.load() != 2) {
+				std::fprintf(stderr, "FAIL: unexpected server counts failed=%u created=%u err=%d\n",
+					server.failed_count.load(), server.created_count.load(), wl_display_get_error(client));
+				exit_code = 20;
+			}
+		}
+	}
+
+	wl_display_disconnect(client);
+	wl_display_terminate(server.display);
+	loop.join();
+	wl_display_destroy(server.display);
+	if (exit_code == 0)
+		std::printf("PASS: wayland dmabuf guest validation and async params.create fallback\n");
+	return exit_code;
+}

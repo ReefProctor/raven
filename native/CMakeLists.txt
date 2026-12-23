@@ -515,6 +515,62 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
             target_compile_options(raven_wayland PRIVATE -Wall -Wextra -Wpedantic -Wconversion)
             target_link_libraries(raven-runtime PRIVATE raven_wayland)
             target_compile_definitions(raven-runtime PRIVATE RAVEN_WAYLAND=1)
+            # Direct Wayland dma-buf presentation with explicit DRM syncobj synchronization for in-process Vulkan swap chains.
+            if(Vulkan_FOUND AND EXISTS "${WAYLAND_PROTOCOLS_DATA}/stable/linux-dmabuf/linux-dmabuf-v1.xml"
+                    AND EXISTS "${WAYLAND_PROTOCOLS_DATA}/staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml")
+                set(RAVEN_DMABUF_PROTOCOL_SOURCES)
+                foreach(protocol stable/linux-dmabuf/linux-dmabuf-v1 staging/linux-drm-syncobj/linux-drm-syncobj-v1)
+                    get_filename_component(protocol_name ${protocol} NAME)
+                    set(PROTOCOL_XML ${WAYLAND_PROTOCOLS_DATA}/${protocol}.xml)
+                    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${protocol_name}-client-protocol.h
+                        COMMAND ${WAYLAND_SCANNER} client-header ${PROTOCOL_XML} ${CMAKE_CURRENT_BINARY_DIR}/${protocol_name}-client-protocol.h
+                        DEPENDS ${PROTOCOL_XML} VERBATIM)
+                    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${protocol_name}-protocol.c
+                        COMMAND ${WAYLAND_SCANNER} private-code ${PROTOCOL_XML} ${CMAKE_CURRENT_BINARY_DIR}/${protocol_name}-protocol.c
+                        DEPENDS ${PROTOCOL_XML} VERBATIM)
+                    list(APPEND RAVEN_DMABUF_PROTOCOL_SOURCES ${CMAKE_CURRENT_BINARY_DIR}/${protocol_name}-client-protocol.h
+                        ${CMAKE_CURRENT_BINARY_DIR}/${protocol_name}-protocol.c)
+                endforeach()
+                if(EXISTS "${WAYLAND_PROTOCOLS_DATA}/staging/tearing-control/tearing-control-v1.xml")
+                    set(PROTOCOL_XML ${WAYLAND_PROTOCOLS_DATA}/staging/tearing-control/tearing-control-v1.xml)
+                    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/tearing-control-v1-client-protocol.h
+                        COMMAND ${WAYLAND_SCANNER} client-header ${PROTOCOL_XML} ${CMAKE_CURRENT_BINARY_DIR}/tearing-control-v1-client-protocol.h
+                        DEPENDS ${PROTOCOL_XML} VERBATIM)
+                    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/tearing-control-v1-protocol.c
+                        COMMAND ${WAYLAND_SCANNER} private-code ${PROTOCOL_XML} ${CMAKE_CURRENT_BINARY_DIR}/tearing-control-v1-protocol.c
+                        DEPENDS ${PROTOCOL_XML} VERBATIM)
+                    list(APPEND RAVEN_DMABUF_PROTOCOL_SOURCES ${CMAKE_CURRENT_BINARY_DIR}/tearing-control-v1-client-protocol.h
+                        ${CMAKE_CURRENT_BINARY_DIR}/tearing-control-v1-protocol.c)
+                    target_compile_definitions(raven_cpu PRIVATE RAVEN_WAYLAND_TEARING_CONTROL=1)
+                endif()
+                target_sources(raven_cpu PRIVATE graphics/wayland_dmabuf.cpp ${RAVEN_DMABUF_PROTOCOL_SOURCES})
+                target_include_directories(raven_cpu PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+                target_link_libraries(raven_cpu PUBLIC PkgConfig::WAYLAND_CLIENT)
+                target_compile_definitions(raven_cpu PRIVATE RAVEN_VULKAN_WAYLAND_DMABUF=1)
+                pkg_check_modules(WAYLAND_SERVER QUIET IMPORTED_TARGET wayland-server)
+                if(WAYLAND_SERVER_FOUND)
+                    find_package(Threads REQUIRED)
+                    set(DMABUF_TEST_SERVER_HEADERS)
+                    foreach(protocol stable/linux-dmabuf/linux-dmabuf-v1 staging/linux-drm-syncobj/linux-drm-syncobj-v1)
+                        get_filename_component(protocol_name ${protocol} NAME)
+                        set(PROTOCOL_XML ${WAYLAND_PROTOCOLS_DATA}/${protocol}.xml)
+                        set(PROTOCOL_HEADER ${CMAKE_CURRENT_BINARY_DIR}/${protocol_name}-server-protocol.h)
+                        add_custom_command(OUTPUT ${PROTOCOL_HEADER}
+                            COMMAND ${WAYLAND_SCANNER} server-header ${PROTOCOL_XML} ${PROTOCOL_HEADER}
+                            DEPENDS ${PROTOCOL_XML} VERBATIM)
+                        list(APPEND DMABUF_TEST_SERVER_HEADERS ${PROTOCOL_HEADER})
+                    endforeach()
+                    add_executable(wayland_dmabuf_test graphics/wayland_dmabuf_test.cpp graphics/wayland_dmabuf.cpp
+                        ${RAVEN_DMABUF_PROTOCOL_SOURCES} ${DMABUF_TEST_SERVER_HEADERS})
+                    target_include_directories(wayland_dmabuf_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR} ${Vulkan_INCLUDE_DIRS})
+                    target_link_libraries(wayland_dmabuf_test PRIVATE PkgConfig::WAYLAND_CLIENT PkgConfig::WAYLAND_SERVER Threads::Threads)
+                    if(EXISTS "${WAYLAND_PROTOCOLS_DATA}/staging/tearing-control/tearing-control-v1.xml")
+                        target_compile_definitions(wayland_dmabuf_test PRIVATE RAVEN_WAYLAND_TEARING_CONTROL=1)
+                    endif()
+                    add_test(NAME native_wayland_dmabuf_validation COMMAND wayland_dmabuf_test)
+                    set_tests_properties(native_wayland_dmabuf_validation PROPERTIES TIMEOUT 15)
+                endif()
+            endif()
             # A pointer that holds its button along a path, for the tests that draw on the isolated compositor.
             add_executable(raven_virtual_pointer desktop/virtual_pointer.cpp)
             target_link_libraries(raven_virtual_pointer PRIVATE PkgConfig::WAYLAND_CLIENT)

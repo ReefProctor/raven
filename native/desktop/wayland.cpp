@@ -215,6 +215,8 @@ struct WaylandPresentation::State {
 		}
 	};
 	std::map<uint64_t,std::unique_ptr<Hosted>> hosted;
+	// Serializes wl_surface_commit on hosted surfaces between viewport updates and direct dma-buf commits.
+	std::mutex hosted_commit_lock;
 	// The rectangle the next frame of a window differs from its last in, when its presenter said so.
 	std::map<uint64_t,std::array<int32_t,4>> within;
 	// The part of the next frame of a maximized window that lies in the work area.
@@ -1084,6 +1086,7 @@ struct WaylandPresentation::State {
 		}
 #ifdef RAVEN_WAYLAND_VIEWPORTER
 		if (viewporter && width && height && (entry->width!=width || entry->height!=height)) {
+			const std::scoped_lock hold(hosted_commit_lock);
 			if (!entry->viewport) entry->viewport=wp_viewporter_get_viewport(viewporter,entry->proxy);
 			wp_viewport_set_destination(entry->viewport,int32_t(width),int32_t(height));
 			entry->width=width; entry->height=height;
@@ -1093,7 +1096,7 @@ struct WaylandPresentation::State {
 #endif
 		if (changed && parent) wl_surface_commit(parent->proxy);
 		wl_display_flush(display);
-		return HostSurface{display,entry->proxy};
+		return HostSurface{display,entry->proxy,HostPlatform::wayland,0,0,&hosted_commit_lock};
 	}
 
 	void overlay(uint64_t handle,uint64_t window,int32_t x,int32_t y,uint32_t width,uint32_t height,std::span<const uint8_t> pixels,size_t stride) {

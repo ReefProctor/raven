@@ -11,10 +11,13 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 struct raven_vulkan_swapchain;
 
 namespace raven {
+
+class WaylandDmabuf;
 
 // What the runtime does for a program whose Vulkan calls run in its own process (graphics/vulkan_inprocess*.c) and that only the runtime
 // can: answer for its windows, and show its swap chains' images in them. The guest's library calls the doors, private exports of
@@ -54,6 +57,14 @@ private:
 	void settle(Shown &shown);
 	void forget(Shown &shown);
 	int take_descriptor(int guest);
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+	bool init_dmabuf();
+	uint64_t create_dmabuf(const raven_vulkan_swapchain &record);
+	bool open_dmabuf_target(Shown &shown);
+	VkResult present_dmabuf(Shown &shown, uint32_t image, int sync);
+	void monitor_dmabuf();
+	void wake_dmabuf_monitor();
+#endif
 
 	NativeProcess &process;
 	VulkanBridge::SurfaceSource windows;
@@ -76,6 +87,13 @@ private:
 	std::array<bool, rings> ring_used{};
 	std::thread presenting;
 	bool closing = false;
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+	bool dmabuf_enabled = false;
+	std::unique_ptr<WaylandDmabuf> dmabuf;
+	int dmabuf_wake_efd = -1;
+	std::thread dmabuf_thread;
+	std::vector<int> deferred_close_fds;
+#endif
 };
 
 }

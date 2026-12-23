@@ -61,16 +61,17 @@ struct device {
 	VkPhysicalDevice physical;
 	uint32_t family;
 	int presents;
+	int dmabuf;
 };
 static struct device devices[64];
 static pthread_mutex_t devices_lock = PTHREAD_MUTEX_INITIALIZER;
 
-void remember_device(VkDevice handle, VkPhysicalDevice physical, uint32_t family, int presents)
+void remember_device(VkDevice handle, VkPhysicalDevice physical, uint32_t family, int presents, int dmabuf)
 {
 	pthread_mutex_lock(&devices_lock);
 	for (size_t index = 0; index < sizeof devices / sizeof *devices; ++index)
 		if (!devices[index].handle || devices[index].handle == handle) {
-			devices[index] = (struct device){handle, physical, family, presents};
+			devices[index] = (struct device){handle, physical, family, presents, dmabuf};
 			break;
 		}
 	pthread_mutex_unlock(&devices_lock);
@@ -95,14 +96,16 @@ int device_answers(VkDevice handle, const char *name)
 	return presents;
 }
 
-static VkPhysicalDevice physical_of(VkDevice handle, uint32_t *family)
+static VkPhysicalDevice physical_of(VkDevice handle, uint32_t *family, int *dmabuf)
 {
 	VkPhysicalDevice physical = 0;
+	*dmabuf = 0;
 	pthread_mutex_lock(&devices_lock);
 	for (size_t index = 0; index < sizeof devices / sizeof *devices && !physical; ++index)
 		if (devices[index].handle == handle) {
 			physical = devices[index].physical;
 			*family = devices[index].family;
+			*dmabuf = devices[index].dmabuf;
 		}
 	pthread_mutex_unlock(&devices_lock);
 	return physical;
@@ -220,6 +223,184 @@ static VkResult make_image(struct swapchain *s, const VkSwapchainCreateInfoKHR *
 	return VK_SUCCESS;
 }
 
+// Direct Wayland dma-buf images with an explicit DRM format modifier shared with the compositor.
+static void reset_images(struct swapchain *s)
+{
+	for (uint32_t index = 0; index < IMAGES; ++index) {
+		if (s->images[index]) {
+			DRIVER(vkDestroyImage)(s->device, s->images[index], 0);
+			s->images[index] = 0;
+		}
+		if (s->memory[index]) {
+			DRIVER(vkFreeMemory)(s->device, s->memory[index], 0);
+			s->memory[index] = 0;
+		}
+		if (s->door.fds[index] >= 0) {
+			close(s->door.fds[index]);
+			s->door.fds[index] = -1;
+		}
+		s->door.sizes[index] = 0;
+	}
+	memset(s->door.offsets, 0, sizeof s->door.offsets);
+	memset(s->door.strides, 0, sizeof s->door.strides);
+	s->door.dmabuf = 0;
+	s->door.fourcc = 0;
+	s->door.plane_count = 0;
+	s->door.modifier = 0;
+}
+
+static int try_make_dmabuf_images(struct swapchain *s, VkPhysicalDevice physical, const VkSwapchainCreateInfoKHR *info,
+	const VkPhysicalDeviceMemoryProperties *types, const struct raven_vulkan_dmabuf_caps *caps)
+{
+	if (!caps->eligible || !caps->modifier_count || caps->modifier_count > RAVEN_VULKAN_DMABUF_MAX_MODIFIERS)
+		return 0;
+	if (info->presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR && info->presentMode != VK_PRESENT_MODE_FIFO_KHR)
+		return 0;
+	const PFN_vkGetImageDrmFormatModifierPropertiesEXT get_mod = device_command(s->device, "vkGetImageDrmFormatModifierPropertiesEXT");
+	const PFN_vkGetMemoryFdKHR memory_fd = device_command(s->device, "vkGetMemoryFdKHR");
+	if (!get_mod || !memory_fd)
+		return 0;
+	VkPhysicalDeviceDrmPropertiesEXT drm = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT, 0, 0, 0, 0, 0, 0, 0};
+	VkPhysicalDeviceProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drm, {0}};
+	DRIVER(vkGetPhysicalDeviceProperties2)(physical, &props);
+	const int same_gpu = (drm.hasRender && drm.renderMajor == caps->drm_major && drm.renderMinor == caps->drm_minor) ||
+		(drm.hasPrimary && drm.primaryMajor == caps->drm_major && drm.primaryMinor == caps->drm_minor);
+	if (!same_gpu)
+		return 0;
+	VkDrmFormatModifierPropertiesListEXT list = {VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT, 0, 0, 0};
+	VkFormatProperties2 fmt_props = {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &list, {0, 0, 0}};
+	DRIVER(vkGetPhysicalDeviceFormatProperties2)(physical, info->imageFormat, &fmt_props);
+	if (!list.drmFormatModifierCount)
+		return 0;
+	VkDrmFormatModifierPropertiesEXT *const driver_mods = calloc(list.drmFormatModifierCount, sizeof *driver_mods);
+	if (!driver_mods)
+		return 0;
+	list.pDrmFormatModifierProperties = driver_mods;
+	DRIVER(vkGetPhysicalDeviceFormatProperties2)(physical, info->imageFormat, &fmt_props);
+	uint64_t good_mods[RAVEN_VULKAN_DMABUF_MAX_MODIFIERS];
+	uint32_t good_planes[RAVEN_VULKAN_DMABUF_MAX_MODIFIERS];
+	uint32_t good_count = 0;
+	for (uint32_t i = 0; i < caps->modifier_count && good_count < RAVEN_VULKAN_DMABUF_MAX_MODIFIERS; ++i) {
+		const uint64_t mod = caps->modifiers[i];
+		uint32_t planes = 0;
+		for (uint32_t j = 0; j < list.drmFormatModifierCount; ++j)
+			if (driver_mods[j].drmFormatModifier == mod) {
+				planes = driver_mods[j].drmFormatModifierPlaneCount;
+				break;
+			}
+		if (!planes || planes > RAVEN_VULKAN_DMABUF_MAX_PLANES)
+			continue;
+		const VkPhysicalDeviceExternalImageFormatInfo ext_info = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO, 0,
+			VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+		const VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod_info = {
+			VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT, &ext_info, mod, VK_SHARING_MODE_EXCLUSIVE, 0, 0};
+		const VkPhysicalDeviceImageFormatInfo2 img_info = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &mod_info,
+			info->imageFormat, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, info->imageUsage, 0};
+		VkExternalImageFormatProperties ext_props = {VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES, 0, {0, 0, 0}};
+		VkImageFormatProperties2 out_props = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, &ext_props, {{0, 0, 0}, 0, 0, 0, 0}};
+		if (DRIVER(vkGetPhysicalDeviceImageFormatProperties2)(physical, &img_info, &out_props) != VK_SUCCESS)
+			continue;
+		if (!(ext_props.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT))
+			continue;
+		if (info->imageExtent.width > out_props.imageFormatProperties.maxExtent.width ||
+			info->imageExtent.height > out_props.imageFormatProperties.maxExtent.height)
+			continue;
+		good_mods[good_count] = mod;
+		good_planes[good_count] = planes;
+		++good_count;
+	}
+	free(driver_mods);
+	if (!good_count)
+		return 0;
+	const uint32_t count = info->minImageCount < 4 ? 4 : info->minImageCount > IMAGES ? IMAGES : info->minImageCount;
+	uint64_t chosen_mod = 0;
+	uint32_t chosen_planes = 0;
+	for (uint32_t index = 0; index < count; ++index) {
+		const VkImageDrmFormatModifierListCreateInfoEXT mod_list = {
+			VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT, 0, index ? 1 : good_count, index ? &chosen_mod : good_mods};
+		const VkExternalMemoryImageCreateInfo external = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, &mod_list,
+			VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+		const VkImageCreateInfo image = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &external, 0, VK_IMAGE_TYPE_2D, info->imageFormat,
+			{info->imageExtent.width, info->imageExtent.height, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+			VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, info->imageUsage, VK_SHARING_MODE_EXCLUSIVE, 0, 0, VK_IMAGE_LAYOUT_UNDEFINED};
+		if (DRIVER(vkCreateImage)(s->device, &image, 0, &s->images[index]) != VK_SUCCESS) {
+			reset_images(s);
+			return 0;
+		}
+		if (!index) {
+			VkImageDrmFormatModifierPropertiesEXT chosen = {VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT, 0, 0};
+			if (get_mod(s->device, s->images[0], &chosen) != VK_SUCCESS) {
+				reset_images(s);
+				return 0;
+			}
+			chosen_mod = chosen.drmFormatModifier;
+			for (uint32_t i = 0; i < good_count; ++i)
+				if (good_mods[i] == chosen_mod) {
+					chosen_planes = good_planes[i];
+					break;
+				}
+			if (!chosen_planes || chosen_planes > RAVEN_VULKAN_DMABUF_MAX_PLANES) {
+				reset_images(s);
+				return 0;
+			}
+		}
+		VkMemoryDedicatedRequirements wants = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS, 0, 0, 0};
+		VkMemoryRequirements2 all = {VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &wants, {0}};
+		const VkImageMemoryRequirementsInfo2 asked = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, 0, s->images[index]};
+		DRIVER(vkGetImageMemoryRequirements2)(s->device, &asked, &all);
+		const VkMemoryRequirements needs = all.memoryRequirements;
+		uint32_t type = types->memoryTypeCount;
+		for (uint32_t candidate = 0; candidate < types->memoryTypeCount; ++candidate)
+			if (needs.memoryTypeBits & (1u << candidate) && (type == types->memoryTypeCount ||
+				types->memoryTypes[candidate].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+				type = candidate;
+				if (types->memoryTypes[candidate].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+					break;
+			}
+		if (type == types->memoryTypeCount || (index && (type != s->door.memory_type || wants.requiresDedicatedAllocation != s->door.dedicated))) {
+			reset_images(s);
+			return 0;
+		}
+		const VkMemoryDedicatedAllocateInfo dedicated = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, 0, s->images[index], 0};
+		const VkExportMemoryAllocateInfo export = {VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+			wants.requiresDedicatedAllocation ? &dedicated : 0, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+		const VkMemoryAllocateInfo allocate = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &export, needs.size, type};
+		if (DRIVER(vkAllocateMemory)(s->device, &allocate, 0, &s->memory[index]) != VK_SUCCESS ||
+			DRIVER(vkBindImageMemory)(s->device, s->images[index], s->memory[index], 0) != VK_SUCCESS) {
+			reset_images(s);
+			return 0;
+		}
+		for (uint32_t plane = 0; plane < chosen_planes; ++plane) {
+			const VkImageSubresource sub = {(VkImageAspectFlags)(VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT << plane), 0, 0};
+			VkSubresourceLayout layout;
+			DRIVER(vkGetImageSubresourceLayout)(s->device, s->images[index], &sub, &layout);
+			if (layout.offset > UINT32_MAX || layout.rowPitch > UINT32_MAX) {
+				reset_images(s);
+				return 0;
+			}
+			s->door.offsets[index][plane] = (uint32_t)layout.offset;
+			s->door.strides[index][plane] = (uint32_t)layout.rowPitch;
+		}
+		const VkMemoryGetFdInfoKHR get = {VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, 0, s->memory[index],
+			VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+		if (memory_fd(s->device, &get, &s->door.fds[index]) != VK_SUCCESS || s->door.fds[index] < 0) {
+			reset_images(s);
+			return 0;
+		}
+		s->door.memory_type = type;
+		s->door.dedicated = wants.requiresDedicatedAllocation;
+		s->door.sizes[index] = needs.size;
+	}
+	s->count = count;
+	s->door.count = count;
+	s->door.dmabuf = 1;
+	s->door.fourcc = caps->fourcc;
+	s->door.plane_count = chosen_planes;
+	s->door.modifier = chosen_mod;
+	s->door.usage = info->imageUsage;
+	return 1;
+}
+
 // The commands that hand each image to the runtime and take it back, and the first change of every image to the present source layout.
 static VkResult make_commands(struct swapchain *s)
 {
@@ -233,11 +414,13 @@ static VkResult make_commands(struct swapchain *s)
 		(result = DRIVER(vkAllocateCommandBuffers)(s->device, &allocate, s->take)) != VK_SUCCESS ||
 		(result = DRIVER(vkAllocateCommandBuffers)(s->device, &one, &first)) != VK_SUCCESS)
 		return result;
+	const VkImageLayout external_layout = s->door.dmabuf ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	const uint32_t external_family = s->door.dmabuf ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL;
 	for (uint32_t index = 0; index < s->count; ++index)
-		if ((result = record(s->give[index], s->images[index], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-				s->family, VK_QUEUE_FAMILY_EXTERNAL)) != VK_SUCCESS ||
-			(result = record(s->take[index], s->images[index], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-				VK_QUEUE_FAMILY_EXTERNAL, s->family)) != VK_SUCCESS)
+		if ((result = record(s->give[index], s->images[index], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, external_layout, s->family,
+				external_family)) != VK_SUCCESS ||
+			(result = record(s->take[index], s->images[index], external_layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, external_family,
+				s->family)) != VK_SUCCESS)
 			return result;
 	const VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, 0, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, 0};
 	if ((result = DRIVER(vkBeginCommandBuffer)(first, &begin)) != VK_SUCCESS)
@@ -276,6 +459,7 @@ static VkResult make_signals(struct swapchain *s, VkPhysicalDevice physical)
 struct create_record {
 	VkDevice device;
 	const VkSwapchainCreateInfoKHR *info;
+	struct raven_vulkan_dmabuf_caps caps;
 	struct swapchain *made;
 	VkResult result;
 };
@@ -285,7 +469,8 @@ static uint64_t linux_create_swapchain(void *record)
 	struct create_record *const r = record;
 	const VkSwapchainCreateInfoKHR *const info = r->info;
 	uint32_t made_family = 0;
-	const VkPhysicalDevice physical = physical_of(r->device, &made_family);
+	int dmabuf_ready = 0;
+	const VkPhysicalDevice physical = physical_of(r->device, &made_family, &dmabuf_ready);
 	struct swapchain *const s = calloc(1, sizeof *s);
 	if (!s || !physical) {
 		free(s);
@@ -320,14 +505,17 @@ static uint64_t linux_create_swapchain(void *record)
 	VkPhysicalDeviceMemoryProperties types;
 	DRIVER(vkGetPhysicalDeviceMemoryProperties)(physical, &types);
 	r->result = s->queue ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
-	for (uint32_t index = 0; index < s->count && r->result == VK_SUCCESS; ++index)
-		r->result = make_image(s, info, &types, index);
+	if (r->result == VK_SUCCESS && dmabuf_ready && r->caps.eligible)
+		try_make_dmabuf_images(s, physical, info, &types, &r->caps);
+	if (!s->door.dmabuf)
+		for (uint32_t index = 0; index < s->count && r->result == VK_SUCCESS; ++index)
+			r->result = make_image(s, info, &types, index);
 	if (r->result == VK_SUCCESS)
 		r->result = make_signals(s, physical);
 	if (r->result == VK_SUCCESS)
 		r->result = make_commands(s);
 	if (r->result != VK_SUCCESS) {
-			destroy(s);
+		destroy(s);
 		return 0;
 	}
 	r->made = s;
@@ -356,20 +544,30 @@ WINAPI VkResult hand_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCrea
 	VkSwapchainKHR *made)
 {
 	(void)allocator;
-	struct create_record record = {device, info, 0, VK_SUCCESS};
-	linux_call(linux_create_swapchain, &record);
-	if (record.result != VK_SUCCESS)
-		return record.result;
-	struct swapchain *const s = record.made;
-	s->shown = door(RAVEN_VULKAN_DOOR_SWAPCHAIN, (uint64_t)(uintptr_t)&s->door, 0, 0);
-	s->hidden = !door(RAVEN_VULKAN_DOOR_SHOWN, s->door.window, 0, 0);
-	linux_call(linux_close_descriptors, s);
-	if (!s->shown) {
+	struct create_record record = {device, info, {0}, 0, VK_SUCCESS};
+	if (info->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR || info->presentMode == VK_PRESENT_MODE_FIFO_KHR)
+		door(RAVEN_VULKAN_DOOR_DMABUF_CAPS, surface_window(info->surface), info->imageFormat, (uint64_t)(uintptr_t)&record.caps);
+	for (int attempt = 0; attempt < 2; ++attempt) {
+		record.made = 0;
+		record.result = VK_SUCCESS;
+		linux_call(linux_create_swapchain, &record);
+		if (record.result != VK_SUCCESS)
+			return record.result;
+		struct swapchain *const s = record.made;
+		const uint32_t tried_dmabuf = s->door.dmabuf;
+		s->shown = door(RAVEN_VULKAN_DOOR_SWAPCHAIN, (uint64_t)(uintptr_t)&s->door, 0, 0);
+		s->hidden = !door(RAVEN_VULKAN_DOOR_SHOWN, s->door.window, 0, 0);
+		linux_call(linux_close_descriptors, s);
+		if (s->shown) {
+			*made = (VkSwapchainKHR)(uintptr_t)s;
+			return VK_SUCCESS;
+		}
 		linux_call(linux_destroy_swapchain, s);
-		return VK_ERROR_INITIALIZATION_FAILED;
+		if (!tried_dmabuf)
+			break;
+		memset(&record.caps, 0, sizeof record.caps);
 	}
-	*made = (VkSwapchainKHR)(uintptr_t)s;
-	return VK_SUCCESS;
+	return VK_ERROR_INITIALIZATION_FAILED;
 }
 
 WINAPI void hand_vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR handle, const VkAllocationCallbacks *allocator)
@@ -414,6 +612,24 @@ static uint32_t queued_image(struct swapchain *s, struct raven_vulkan_ring *ring
 	struct timespec now, left;
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	const uint64_t start = (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
+	if (ring->per_image) {
+		for (;;) {
+			const uint32_t seq = __atomic_load_n(&ring->free_seq, __ATOMIC_ACQUIRE);
+			for (uint32_t step = 0; step < s->count; ++step) {
+				const uint32_t image = (s->next + step) % s->count;
+				const uint32_t freed = __atomic_load_n(&ring->image_free[image], __ATOMIC_ACQUIRE);
+				if (!s->held[image] && (int32_t)(s->given_by[image] - freed) <= 0)
+					return image;
+			}
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			const uint64_t spent = (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec - start;
+			if (spent >= timeout)
+				return s->count;
+			left.tv_sec = (time_t)((timeout - spent) / 1000000000);
+			left.tv_nsec = (long)((timeout - spent) % 1000000000);
+			syscall(SYS_futex, &ring->free_seq, FUTEX_WAIT, seq, timeout == UINT64_MAX ? 0 : &left, 0, 0);
+		}
+	}
 	for (;;) {
 		const uint32_t freed = __atomic_load_n(&ring->free, __ATOMIC_ACQUIRE);
 		for (uint32_t step = 0; step < s->count; ++step) {
@@ -542,7 +758,10 @@ static void queue_present(struct swapchain *s, struct raven_vulkan_ring *ring, s
 	entry->image = r->image;
 	entry->fd = r->fd;
 	r->fd = -1;
-	s->given_by[r->image] = queued + 1;
+	if (ring->per_image)
+		s->given_by[r->image] += 1;
+	else
+		s->given_by[r->image] = queued + 1;
 	__atomic_store_n(&ring->queued, queued + 1, __ATOMIC_RELEASE);
 	uint32_t *const bell = (uint32_t *)(uintptr_t)s->door.bell;
 	__atomic_add_fetch(bell, 1, __ATOMIC_RELEASE);
@@ -625,10 +844,16 @@ WINAPI VkResult hand_vkGetDeviceGroupPresentCapabilitiesKHR(VkDevice device, VkD
 	return VK_SUCCESS;
 }
 
-// Takes the first structure of a type out of a chain past its head for the driver's call; what goes back is where it was.
-static VkBaseOutStructure *take_link(void *head, VkStructureType type, VkBaseOutStructure **previous)
+// Takes the first structure of a type out of a pNext chain; *previous is null when the removed link was the head.
+static VkBaseOutStructure *take_link(const void **head_next, VkStructureType type, VkBaseOutStructure **previous)
 {
-	for (VkBaseOutStructure *at = head; at->pNext; at = at->pNext)
+	VkBaseOutStructure *at = (VkBaseOutStructure *)(uintptr_t)*head_next;
+	if (at && at->sType == type) {
+		*head_next = at->pNext;
+		*previous = 0;
+		return at;
+	}
+	for (; at && at->pNext; at = at->pNext)
 		if (at->pNext->sType == type) {
 			VkBaseOutStructure *const link = at->pNext;
 			at->pNext = link->pNext;
@@ -647,19 +872,27 @@ struct image_record {
 };
 
 // An image made over a swap chain is bound to the memory of one of its images, which the runtime can take: it gets the same external
-// memory.
+// memory and, for dma-buf swap chains, the same explicit DRM format modifier.
 static uint64_t linux_create_image(void *record)
 {
 	struct image_record *const r = record;
 	VkImageCreateInfo info = *(const VkImageCreateInfo *)r->info;
 	VkBaseOutStructure *previous = 0;
-	VkBaseOutStructure *const over = take_link(&info, VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR, &previous);
-	VkExternalMemoryImageCreateInfo external = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, info.pNext,
-		VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
-	if (over && ((const VkImageSwapchainCreateInfoKHR *)over)->swapchain)
+	VkBaseOutStructure *const over = take_link(&info.pNext, VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR, &previous);
+	const struct swapchain *const s = over ? (const struct swapchain *)(uintptr_t)((const VkImageSwapchainCreateInfoKHR *)over)->swapchain : 0;
+	uint64_t modifier = s ? s->door.modifier : 0;
+	VkImageDrmFormatModifierListCreateInfoEXT mod_list = {VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT, info.pNext, 1,
+		&modifier};
+	VkExternalMemoryImageCreateInfo external = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+		s && s->door.dmabuf ? (const void *)&mod_list : info.pNext,
+		s && s->door.dmabuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+	if (s) {
+		if (s->door.dmabuf)
+			info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
 		info.pNext = &external;
+	}
 	r->result = DRIVER(vkCreateImage)(r->device, &info, 0, r->made);
-	if (over)
+	if (over && previous)
 		previous->pNext = over;
 	return 0;
 }
@@ -688,7 +921,7 @@ static uint64_t linux_bind_images(void *record)
 	memcpy(copies, infos, r->count * sizeof *copies);
 	r->result = VK_SUCCESS;
 	for (uint32_t index = 0; index < r->count; ++index) {
-		VkBaseOutStructure *const link = take_link(&copies[index], VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR, &taken[index * 2]);
+		VkBaseOutStructure *const link = take_link(&copies[index].pNext, VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR, &taken[index * 2]);
 		taken[index * 2 + 1] = link;
 		if (!link)
 			continue;
@@ -704,7 +937,7 @@ static uint64_t linux_bind_images(void *record)
 	if (r->result == VK_SUCCESS)
 		r->result = DRIVER(vkBindImageMemory2)(r->device, r->count, copies);
 	for (uint32_t index = r->count; index-- > 0;)
-		if (taken[index * 2 + 1])
+		if (taken[index * 2 + 1] && taken[index * 2])
 			taken[index * 2]->pNext = taken[index * 2 + 1];
 	free(taken);
 	free(copies);

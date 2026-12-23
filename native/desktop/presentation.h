@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <utility>
 #include <span>
@@ -40,6 +41,8 @@ struct HostSurface {
 	void *surface = nullptr;
 	HostPlatform platform = HostPlatform::wayland;
 	uint32_t window = 0, visual = 0;
+	// Serializes wl_surface_commit calls on the hosted Wayland surface between viewport updates and direct dma-buf presents.
+	std::mutex *surface_lock = nullptr;
 };
 
 struct DesktopPresentation {

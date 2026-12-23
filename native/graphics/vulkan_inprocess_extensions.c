@@ -43,6 +43,14 @@ static const char *const sharing[] = {
 	"VK_KHR_external_memory", "VK_KHR_external_memory_fd", "VK_KHR_external_semaphore", "VK_KHR_external_semaphore_fd",
 	"VK_KHR_dedicated_allocation", "VK_KHR_get_memory_requirements2",
 };
+// Extra device extensions for direct Wayland dma-buf swap chains; enabled together when the driver offers them.
+static const char *const dmabuf_sharing[] = {
+	"VK_EXT_external_memory_dma_buf", "VK_EXT_image_drm_format_modifier", "VK_EXT_queue_family_foreign",
+	"VK_EXT_physical_device_drm",
+};
+static const char *const dmabuf_optional[] = {
+	"VK_KHR_image_format_list",
+};
 
 #define COUNT(array) (sizeof (array) / sizeof *(array))
 
@@ -313,13 +321,18 @@ static uint64_t linux_create_device(void *record)
 	struct enumerate_record listing = {r->device, 0, 0, 0, VK_SUCCESS};
 	uint32_t offered_count = 0;
 	VkExtensionProperties *const offered = driver_extensions(&listing, 0, &offered_count);
-	const char **const names = malloc((info.enabledExtensionCount + COUNT(sharing)) * sizeof *names);
+	const char **const names = malloc((info.enabledExtensionCount + COUNT(sharing) + COUNT(dmabuf_sharing) + COUNT(dmabuf_optional)) *
+		sizeof *names);
 	if (!offered || !names) {
 		free(offered);
 		free(names);
 		r->result = listing.result != VK_SUCCESS ? listing.result : VK_ERROR_OUT_OF_HOST_MEMORY;
 		return 0;
 	}
+	const VkDeviceCreateInfo *const asked = r->info;
+	int presents = 0;
+	for (uint32_t index = 0; index < asked->enabledExtensionCount; ++index)
+		presents |= !strcmp(asked->ppEnabledExtensionNames[index], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 	// VK_KHR_swapchain stays when the driver has it, for the present layout of images; the swap chains themselves remain the library's.
 	uint32_t count = 0;
 	for (uint32_t index = 0; index < info.enabledExtensionCount; ++index) {
@@ -336,15 +349,29 @@ static uint64_t linux_create_device(void *record)
 			if (!strcmp(offered[offer].extensionName, sharing[index]))
 				names[count++] = sharing[index], has = 1;
 	}
+	int dmabuf_ready = presents;
+	for (size_t index = 0; dmabuf_ready && index < COUNT(dmabuf_sharing); ++index) {
+		int has = 0;
+		for (uint32_t offer = 0; offer < offered_count && !has; ++offer)
+			has = !strcmp(offered[offer].extensionName, dmabuf_sharing[index]);
+		dmabuf_ready = has;
+	}
+	if (dmabuf_ready) {
+		for (size_t index = 0; index < COUNT(dmabuf_sharing); ++index)
+			if (!listed(names, count, dmabuf_sharing[index]))
+				names[count++] = dmabuf_sharing[index];
+		for (size_t index = 0; index < COUNT(dmabuf_optional); ++index) {
+			int has = listed(names, count, dmabuf_optional[index]);
+			for (uint32_t offer = 0; offer < offered_count && !has; ++offer)
+				if (!strcmp(offered[offer].extensionName, dmabuf_optional[index]))
+					names[count++] = dmabuf_optional[index], has = 1;
+		}
+	}
 	info.enabledExtensionCount = count;
 	info.ppEnabledExtensionNames = names;
 	// The chain past the copied head is the program's: what is taken out goes back as it was.
 	struct taken_link taken[COUNT(presenting_features)];
 	const size_t taken_count = take_presenting_features((VkBaseOutStructure *)&info, taken, COUNT(taken));
-	const VkDeviceCreateInfo *const asked = r->info;
-	int presents = 0;
-	for (uint32_t index = 0; index < asked->enabledExtensionCount; ++index)
-		presents |= !strcmp(asked->ppEnabledExtensionNames[index], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 	VkDeviceQueueCreateInfo *infos = 0;
 	float *priorities = 0;
 	const uint32_t own = presents ? add_queue(r->device, &info, &infos, &priorities) : info.queueCreateInfoCount;
@@ -358,7 +385,7 @@ static uint64_t linux_create_device(void *record)
 			remember_queue(*(VkDevice *)r->made, infos[own].queueFamilyIndex, queue);
 		}
 		remember_device(*(VkDevice *)r->made, r->device, info.queueCreateInfoCount ? info.pQueueCreateInfos[0].queueFamilyIndex : 0,
-			presents);
+			presents, dmabuf_ready);
 	}
 	for (size_t index = taken_count; index-- > 0;)
 		taken[index].previous->pNext = taken[index].link;

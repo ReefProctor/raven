@@ -5,7 +5,7 @@
 // The record the runtime hands raven_vulkan_inprocess in the guest's Vulkan library (vulkan_inprocess.c) through unix_call: the
 // guest's Linux side and the runtime's doors, and back the commands' names and Windows entries, both arrays of `count` addresses in the
 // guest.
-#define RAVEN_VULKAN_INPROCESS_VERSION 5
+#define RAVEN_VULKAN_INPROCESS_VERSION 6
 #define RAVEN_VULKAN_INPROCESS_LIBRARY "raven-vulkan-linux.so"
 
 // The doors: private exports of the runtime's vulkan-1.dll the library calls from Windows code for what only the runtime knows, as a
@@ -15,9 +15,11 @@
 #define RAVEN_VULKAN_DOOR_PRESENT 2
 #define RAVEN_VULKAN_DOOR_RETIRE 3
 #define RAVEN_VULKAN_DOOR_SHOWN 4
-#define RAVEN_VULKAN_DOORS 5
+#define RAVEN_VULKAN_DOOR_DMABUF_CAPS 5
+#define RAVEN_VULKAN_DOORS 6
 #define RAVEN_VULKAN_DOOR_NAMES \
-	{"raven_vulkan_extent", "raven_vulkan_swapchain", "raven_vulkan_present", "raven_vulkan_retire", "raven_vulkan_shown"}
+	{"raven_vulkan_extent", "raven_vulkan_swapchain", "raven_vulkan_present", "raven_vulkan_retire", "raven_vulkan_shown", \
+	 "raven_vulkan_dmabuf_caps"}
 
 // A swap chain the program made, as raven_vulkan_swapchain(&record) hands it to the runtime, which answers a number for it or 0. The
 // images are 2D, one level and one layer, optimally tiled and exclusive to a queue family; each has memory of its own, whose opaque file
@@ -28,6 +30,20 @@
 // answers whether the window is on the screen.
 #define RAVEN_VULKAN_SWAPCHAIN_IMAGES 8
 #define RAVEN_VULKAN_SETTLE 0xffffffffu
+#define RAVEN_VULKAN_DMABUF_MAX_MODIFIERS 64
+#define RAVEN_VULKAN_DMABUF_MAX_PLANES 4
+
+// Filled by raven_vulkan_dmabuf_caps(window, vk_format, &caps): whether the window accepts direct Wayland dma-buf buffers for this
+// format, the compositor's DRM render device major/minor, the DRM fourcc, and the ordered list of explicit modifiers.
+struct raven_vulkan_dmabuf_caps {
+	uint32_t eligible;
+	uint32_t fourcc;
+	int64_t drm_major;
+	int64_t drm_minor;
+	uint32_t modifier_count;
+	uint32_t reserved;
+	uint64_t modifiers[RAVEN_VULKAN_DMABUF_MAX_MODIFIERS];
+};
 
 struct raven_vulkan_swapchain {
 	uint64_t window;
@@ -43,22 +59,33 @@ struct raven_vulkan_swapchain {
 	// Written by the runtime as it takes the swap chain: whether another process of the prefix owns the window, whose client area
 	// the library then asks for on each acquire, since no present of its own tells it of a resize or the window's end.
 	uint32_t foreign;
+	// Non-zero when the guest exported dma-buf images with an explicit DRM format modifier for direct Wayland presentation.
+	uint32_t dmabuf;
+	uint32_t fourcc;
+	uint32_t plane_count;
+	uint64_t modifier;
 	// Written by the runtime as it takes the swap chain: the guest's addresses of the swap chain's present queue and of the bell that
 	// wakes the runtime's presenting thread, both in memory the runtime shares with the guest; 0 for none, when the library presents
 	// through the door.
 	uint64_t ring, bell;
 	uint64_t sizes[RAVEN_VULKAN_SWAPCHAIN_IMAGES];
 	int32_t fds[RAVEN_VULKAN_SWAPCHAIN_IMAGES];
+	uint32_t offsets[RAVEN_VULKAN_SWAPCHAIN_IMAGES][RAVEN_VULKAN_DMABUF_MAX_PLANES];
+	uint32_t strides[RAVEN_VULKAN_SWAPCHAIN_IMAGES][RAVEN_VULKAN_DMABUF_MAX_PLANES];
 };
 
 // A swap chain's presents, queued by the library without a door each, as a driver's queue takes a present without waiting for the screen:
 // the library writes the entry of its `queued`th present, counts it, adds one to the bell and wakes the runtime on it; the runtime counts
 // in `taken` the presents it has taken, with their sync files, and in `free` those whose images it no longer reads, waking the library on
-// `free`. A present that is not shown sets `result` to its VkResult, which the library reads and clears.
+// `free`. When `per_image` is non-zero, the runtime signals per-image release counts in `image_free[i]` and wakes `free_seq`. A present
+// that is not shown sets `result` to its VkResult, which the library reads and clears.
 #define RAVEN_VULKAN_RING_ENTRIES RAVEN_VULKAN_SWAPCHAIN_IMAGES
 struct raven_vulkan_ring {
 	uint32_t queued, taken, free;
 	int32_t result;
+	uint32_t per_image;
+	uint32_t free_seq;
+	uint32_t image_free[RAVEN_VULKAN_SWAPCHAIN_IMAGES];
 	struct {
 		uint32_t image;
 		int32_t fd;
