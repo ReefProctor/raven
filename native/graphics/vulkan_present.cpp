@@ -279,6 +279,14 @@ bool VulkanPresenter::open_target(Shown &item)
 		return true;
 	if (!windows.create || (windows.shown && !windows.shown(item.window)))
 		return false;
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+	const bool dmabuf_attached = std::any_of(shown.begin(), shown.end(), [&](const auto &entry) {
+		return entry.second.get() != &item && entry.second->window == item.window &&
+			entry.second->dmabuf && entry.second->dmabuf->raw_surface;
+	});
+	if (dmabuf_attached)
+		return false;
+#endif
 	const auto host = windows.create(item.window);
 	if (!host)
 		return false;
@@ -366,7 +374,12 @@ void VulkanPresenter::close_target(Shown &item)
 	if (item.surface) {
 		vkDestroySurfaceKHR(instance, item.surface, nullptr);
 		const bool shared = std::any_of(shown.begin(), shown.end(), [&](const auto &entry) {
-			return entry.second.get() != &item && entry.second->window == item.window && entry.second->surface;
+			return entry.second.get() != &item && entry.second->window == item.window &&
+				(entry.second->surface
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+					|| (entry.second->dmabuf && entry.second->dmabuf->raw_surface)
+#endif
+				);
 		});
 		if (windows.release && !shared)
 			windows.release(item.window);
@@ -766,6 +779,12 @@ bool VulkanPresenter::open_dmabuf_target(Shown &item)
 	if (item.dmabuf->raw_surface)
 		return true;
 	if (!windows.create || (windows.shown && !windows.shown(item.window)))
+		return false;
+	// Do not attach dmabuf syncobj or tearing objects while a host Vulkan surface owns this window's wl_surface.
+	const bool ordinary_attached = std::any_of(shown.begin(), shown.end(), [&](const auto &entry) {
+		return entry.second.get() != &item && entry.second->window == item.window && entry.second->surface;
+	});
+	if (ordinary_attached)
 		return false;
 	const auto host = windows.create(item.window);
 	if (!host)

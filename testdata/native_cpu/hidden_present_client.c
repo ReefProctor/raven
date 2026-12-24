@@ -82,8 +82,10 @@ static DWORD WINAPI wait_late(void *entered)
 unsigned int raven_entry(void)
 {
 	const int end_waiter = argument("ended");
+	const int overlap = argument("overlap");
 	const uint32_t targets = argument("mixed") ? 2 : 1;
-	HWND windows[2] = {CreateWindowExW(0, L"STATIC", L"hidden", WS_OVERLAPPEDWINDOW, 0, 0, 96, 72, NULL, NULL, NULL, NULL), NULL};
+	HWND windows[2] = {CreateWindowExW(0, L"STATIC", L"hidden", WS_OVERLAPPEDWINDOW | (overlap ? WS_VISIBLE : 0), 0, 0,
+		overlap ? 320 : 96, overlap ? 240 : 72, NULL, NULL, NULL, NULL), NULL};
 	if (targets == 2)
 		windows[1] = CreateWindowExW(0, L"STATIC", L"shown", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 320, 240, NULL, NULL, NULL, NULL);
 	if (!windows[0] || !windows[targets - 1]) return 1;
@@ -153,6 +155,85 @@ unsigned int raven_entry(void)
 	VkDeviceCreateInfo device_info = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, waits ? &id_features : 0, 0, 1, &queue_info, 0, 0, waits ? 3 : 1,
 		device_extensions, 0};
 	if (vkCreateDevice(physical[0], &device_info, 0, &device) != VK_SUCCESS) return 8;
+	if (overlap) {
+		/* Let the Wayland toplevel map before presenting overlapping swap chains on the shown window. */
+		for (int t = 0; t < 10; ++t) {
+			MSG msg;
+			while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+				TranslateMessage(&msg);
+				DispatchMessageW(&msg);
+			}
+			Sleep(10);
+		}
+		/* Two swap chains on one shown window: an ordinary one (RGBA8, ineligible for dmabuf) and a dmabuf one (BGRA8 IMMEDIATE),
+		 * overlapping in both orders so neither attaches onto a live host surface nor destroys the wl_surface of the other. */
+		VkQueue q = VK_NULL_HANDLE;
+		vkGetDeviceQueue(device, family, 0, &q);
+		VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+		VkFence f = VK_NULL_HANDLE;
+		if (vkCreateFence(device, &fi, 0, &f) != VK_SUCCESS) return 50;
+		VkCommandPoolCreateInfo pi_pool = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, 0, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, family};
+		VkCommandPool cpool = VK_NULL_HANDLE;
+		VkCommandBuffer cbuf = VK_NULL_HANDLE;
+		if (vkCreateCommandPool(device, &pi_pool, 0, &cpool) != VK_SUCCESS) return 50;
+		VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, 0, cpool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+		if (vkAllocateCommandBuffers(device, &cai, &cbuf) != VK_SUCCESS) return 50;
+		VkSwapchainCreateInfoKHR ord_info = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, 0, 0, surfaces[0], caps[0].minImageCount + 1,
+			VK_FORMAT_R8G8B8A8_UNORM, chosen[0].colorSpace, caps[0].currentExtent, 1,
+			VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, 0,
+			caps[0].currentTransform, VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_PRESENT_MODE_FIFO_KHR, VK_TRUE, 0};
+		VkSwapchainCreateInfoKHR dma_info = ord_info;
+		dma_info.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+		dma_info.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+		VkSwapchainKHR ord = VK_NULL_HANDLE, dma = VK_NULL_HANDLE, ord2 = VK_NULL_HANDLE;
+		VkImage imgs[16];
+		uint32_t ic = 16;
+		#define PRESENT_N(sw, n, err) do { \
+			ic = 16; \
+			if (vkGetSwapchainImagesKHR(device, sw, &ic, imgs) != VK_SUCCESS || !ic) return err; \
+			for (uint32_t k = 0; k < (n); ++k) { \
+				uint32_t idx = 0; \
+				if (!usable(vkAcquireNextImageKHR(device, sw, UINT64_MAX, VK_NULL_HANDLE, f, &idx), 1) || idx >= ic || \
+					vkWaitForFences(device, 1, &f, VK_TRUE, UINT64_MAX) != VK_SUCCESS || vkResetFences(device, 1, &f) != VK_SUCCESS) \
+					return err; \
+				VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; \
+				VkImageMemoryBarrier bar = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, 0, 0, 0, VK_IMAGE_LAYOUT_UNDEFINED, \
+					VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, imgs[idx], \
+					{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}}; \
+				if (vkResetCommandBuffer(cbuf, 0) != VK_SUCCESS || vkBeginCommandBuffer(cbuf, &bi) != VK_SUCCESS) return err; \
+				vkCmdPipelineBarrier(cbuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, 0, 0, 0, 1, &bar); \
+				VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, 0, 0, 0, 0, 1, &cbuf, 0, 0}; \
+				if (vkEndCommandBuffer(cbuf) != VK_SUCCESS || vkQueueSubmit(q, 1, &si, 0) != VK_SUCCESS || vkQueueWaitIdle(q) != VK_SUCCESS) \
+					return err; \
+				VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, 0, 0, 0, 1, &sw, &idx, 0}; \
+				if (!usable(vkQueuePresentKHR(q, &pi), 1)) return err; \
+			} \
+		} while (0)
+		if (vkCreateSwapchainKHR(device, &ord_info, 0, &ord) != VK_SUCCESS) return 51;
+		PRESENT_N(ord, 1, 52);
+		Sleep(50);
+		if (vkCreateSwapchainKHR(device, &dma_info, 0, &dma) != VK_SUCCESS) return 53;
+		PRESENT_N(dma, 2, 54);
+		Sleep(50);
+		vkDestroySwapchainKHR(device, ord, 0);
+		PRESENT_N(dma, 2, 55);
+		Sleep(50);
+		if (vkCreateSwapchainKHR(device, &ord_info, 0, &ord2) != VK_SUCCESS) return 56;
+		PRESENT_N(ord2, 1, 57);
+		Sleep(50);
+		vkDestroySwapchainKHR(device, ord2, 0);
+		PRESENT_N(dma, 2, 58);
+		Sleep(50);
+		#undef PRESENT_N
+		vkDestroySwapchainKHR(device, dma, 0);
+		vkDestroyCommandPool(device, cpool, 0);
+		vkDestroyFence(device, f, 0);
+		vkDestroyDevice(device, 0);
+		vkDestroySurfaceKHR(instance, surfaces[0], 0);
+		vkDestroyInstance(instance, 0);
+		DestroyWindow(windows[0]);
+		return 0;
+	}
 	PFN_vkWaitForPresentKHR wait_present = (PFN_vkWaitForPresentKHR)vkGetDeviceProcAddr(device, "vkWaitForPresentKHR");
 	if (waits && !wait_present) return 30;
 	VkSwapchainKHR swaps[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
