@@ -444,7 +444,18 @@ std::unique_ptr<WaylandDmabuf::Swapchain> WaylandDmabuf::create_swapchain(uint64
 	};
 	std::array<zwp_linux_buffer_params_v1 *, RAVEN_VULKAN_SWAPCHAIN_IMAGES> pending_params{};
 	std::array<CreateResult, RAVEN_VULKAN_SWAPCHAIN_IMAGES> results{};
+	bool any_create_sent = false;
 	auto destroy_params = [&]() {
+		if (any_create_sent) {
+			// Roundtrip before destroying params so wl_buffers already created by the compositor are collected and destroyed.
+			wl_display_roundtrip_queue(display, queue);
+			any_create_sent = false;
+			for (uint32_t i = 0; i < sc->count; ++i)
+				if (results[i].buffer && !sc->buffers[i]) {
+					sc->buffers[i] = results[i].buffer;
+					results[i].buffer = nullptr;
+				}
+		}
 		for (uint32_t i = 0; i < sc->count; ++i)
 			if (pending_params[i]) {
 				zwp_linux_buffer_params_v1_destroy(pending_params[i]);
@@ -523,6 +534,7 @@ std::unique_ptr<WaylandDmabuf::Swapchain> WaylandDmabuf::create_swapchain(uint64
 			zwp_linux_buffer_params_v1_add(params, fd, p, record.offsets[i][p], record.strides[i][p], mod_hi, mod_lo);
 		// Use async create (not create_immed) so a compositor-rejected buffer falls back without disconnecting the shared display.
 		zwp_linux_buffer_params_v1_create(params, int32_t(record.width), int32_t(record.height), expected_fourcc, 0);
+		any_create_sent = true;
 		::close(fd);
 		if (!create_timeline(sc->release_handles[i], sc->release_tls[i])) {
 			destroy_params();
@@ -537,6 +549,7 @@ std::unique_ptr<WaylandDmabuf::Swapchain> WaylandDmabuf::create_swapchain(uint64
 		}
 	}
 	const int rt = wl_display_roundtrip_queue(display, queue);
+	any_create_sent = false;
 	destroy_params();
 	bool all_created = rt >= 0;
 	for (uint32_t i = 0; i < record.count; ++i) {

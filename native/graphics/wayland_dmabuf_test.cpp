@@ -41,6 +41,7 @@ struct MockServer {
 	std::atomic<bool> fail_next_create{false};
 	std::atomic<uint32_t> created_count{0};
 	std::atomic<uint32_t> failed_count{0};
+	std::atomic<int32_t> live_buffers{0};
 	std::atomic<int32_t> live_callbacks{0};
 	std::atomic<bool> signal_on_detach{false};
 	std::atomic<bool> release_signaled{false};
@@ -127,7 +128,9 @@ const struct zwp_linux_buffer_params_v1_interface kParamsIface = {
 			return;
 		}
 		wl_resource *buf = wl_resource_create(client, &wl_buffer_interface, 1, 0);
-		wl_resource_set_implementation(buf, &kBufferIface, nullptr, nullptr);
+		st->server->live_buffers.fetch_add(1);
+		wl_resource_set_implementation(buf, &kBufferIface, st->server,
+			[](wl_resource *r) { static_cast<MockServer *>(wl_resource_get_user_data(r))->live_buffers.fetch_sub(1); });
 		st->server->created_count.fetch_add(1);
 		zwp_linux_buffer_params_v1_send_created(res, buf);
 	},
@@ -634,6 +637,28 @@ int main()
 								exit_code = 31;
 							}
 						}
+					}
+				}
+				// 12. Partial create failure (image 0 valid, image 1 invalid) must not leak image 0's wl_buffer in the compositor.
+				if (exit_code == 0) {
+					auto partial_stride = valid_record(kW, kH, kStride, kSize);
+					partial_stride.strides[1][0] = kStride - 4;
+					if (dmabuf.create_swapchain(12, partial_stride, fresh_fd, &why) != nullptr) {
+						std::fprintf(stderr, "FAIL: partial invalid stride was accepted\n");
+						exit_code = 32;
+					}
+					auto partial_fd = valid_record(kW, kH, kStride, kSize);
+					if (dmabuf.create_swapchain(13, partial_fd, [&](int idx) {
+						return idx == 0 ? make_dmabuf(card_fd, kW, kH) : -1;
+					}, &why) != nullptr) {
+						std::fprintf(stderr, "FAIL: partial missing fd was accepted\n");
+						exit_code = 33;
+					}
+					wl_display_roundtrip(client);
+					if (server.live_buffers.load() != 0) {
+						std::fprintf(stderr, "FAIL: partial create leaked %d wl_buffer(s) in compositor\n",
+							server.live_buffers.load());
+						exit_code = 34;
 					}
 				}
 				if (surf)
