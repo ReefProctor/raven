@@ -386,7 +386,7 @@ int main()
 	MockServer server;
 	if (!find_timeline_render_node(server.render_dev, server.render_fd)) {
 		std::fprintf(stderr, "no /dev/dri/renderD* with timeline syncobj; skipping\n");
-		return 0;
+		return 77;
 	}
 	int sv[2]{-1, -1};
 	if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0)
@@ -426,7 +426,7 @@ int main()
 		wl_display_terminate(server.display);
 		loop.join();
 		wl_display_destroy(server.display);
-		return 0;
+		return 77;
 	}
 	{
 		raven::WaylandDmabuf dmabuf;

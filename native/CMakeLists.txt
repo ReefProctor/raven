@@ -568,7 +568,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
                         target_compile_definitions(wayland_dmabuf_test PRIVATE RAVEN_WAYLAND_TEARING_CONTROL=1)
                     endif()
                     add_test(NAME native_wayland_dmabuf_validation COMMAND wayland_dmabuf_test)
-                    set_tests_properties(native_wayland_dmabuf_validation PROPERTIES TIMEOUT 15)
+                    set_tests_properties(native_wayland_dmabuf_validation PROPERTIES TIMEOUT 15 SKIP_RETURN_CODE 77)
                 endif()
             endif()
             # A pointer that holds its button along a path, for the tests that draw on the isolated compositor.
