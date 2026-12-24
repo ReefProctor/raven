@@ -86,8 +86,14 @@ public:
 	// Cancels a pending FIFO frame callback once its deadline passes so hidden or occluded windows do not hang.
 	bool expire_frame_wait(Swapchain &sc, std::chrono::steady_clock::time_point now);
 
-	// Waits bounded for in-flight points, tears down buffers/syncobjs, and returns release_efds for deferred close.
-	void destroy_swapchain(Swapchain &sc, std::vector<int> &deferred_close_fds, bool &release_host_surface);
+	// Detaches any on-screen buffer and cancels pending FIFO callbacks before waiting for release.
+	void detach_swapchain(Swapchain &sc);
+
+	// Waits bounded for all in-flight release and acquire points. Safe to call without presenter lock once removed from shown.
+	void wait_swapchain_idle(const Swapchain &sc) const;
+
+	// Tears down buffers and syncobjs, returning release_efds for deferred close. Waits for in-flight points when wait is true.
+	void destroy_swapchain(Swapchain &sc, std::vector<int> &deferred_close_fds, bool &release_host_surface, bool wait = true);
 
 	// Processes a signaled release_efd for one image. Returns true if the image became idle.
 	bool handle_release_efd(Swapchain &sc, uint32_t image);
@@ -111,7 +117,7 @@ private:
 	void destroy_timeline(uint32_t &handle, wp_linux_drm_syncobj_timeline_v1 *&tl);
 	bool point_signaled(uint32_t handle, uint64_t point) const;
 	bool arm_eventfd(uint32_t handle, uint64_t point, int efd) const;
-	void wait_point(uint32_t handle, uint64_t point, uint64_t timeout_ns) const;
+	void wait_points(const uint32_t *handles, const uint64_t *points, uint32_t count, int64_t deadline_ns) const;
 
 	wl_display *display = nullptr;
 	wl_event_queue *queue = nullptr;

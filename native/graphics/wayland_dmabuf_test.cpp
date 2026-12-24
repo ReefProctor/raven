@@ -37,10 +37,35 @@ struct FormatEntry {
 struct MockServer {
 	wl_display *display = nullptr;
 	dev_t render_dev = 0;
+	int render_fd = -1;
 	std::atomic<bool> fail_next_create{false};
 	std::atomic<uint32_t> created_count{0};
 	std::atomic<uint32_t> failed_count{0};
 	std::atomic<int32_t> live_callbacks{0};
+	std::atomic<bool> signal_on_detach{false};
+	std::atomic<bool> release_signaled{false};
+	int pending_rel_fd = -1;
+	uint64_t pending_rel_point = 0;
+	bool detached_null = false;
+	std::thread signaler;
+	~MockServer()
+	{
+		if (signaler.joinable())
+			signaler.join();
+		if (pending_rel_fd >= 0)
+			::close(pending_rel_fd);
+		if (render_fd >= 0)
+			::close(render_fd);
+	}
+};
+
+struct TimelineState {
+	int fd = -1;
+	~TimelineState()
+	{
+		if (fd >= 0)
+			::close(fd);
+	}
 };
 
 struct ParamsState {
@@ -141,19 +166,28 @@ const struct wp_linux_drm_syncobj_timeline_v1_interface kTimelineIface = {
 const struct wp_linux_drm_syncobj_surface_v1_interface kSyncSurfaceIface = {
 	[](wl_client *, wl_resource *res) { wl_resource_destroy(res); },
 	[](wl_client *, wl_resource *, wl_resource *, uint32_t, uint32_t) {},
-	[](wl_client *, wl_resource *, wl_resource *, uint32_t, uint32_t) {},
+	[](wl_client *, wl_resource *res, wl_resource *tl, uint32_t hi, uint32_t lo) {
+		auto *server = static_cast<MockServer *>(wl_resource_get_user_data(res));
+		auto *ts = static_cast<TimelineState *>(wl_resource_get_user_data(tl));
+		if (server->pending_rel_fd >= 0)
+			::close(server->pending_rel_fd);
+		server->pending_rel_fd = ts && ts->fd >= 0 ? ::fcntl(ts->fd, F_DUPFD_CLOEXEC, 0) : -1;
+		server->pending_rel_point = (uint64_t(hi) << 32) | uint64_t(lo);
+	},
 };
 
 const struct wp_linux_drm_syncobj_manager_v1_interface kSyncMgrIface = {
 	[](wl_client *, wl_resource *res) { wl_resource_destroy(res); },
 	[](wl_client *client, wl_resource *res, uint32_t id, wl_resource *) {
+		auto *server = static_cast<MockServer *>(wl_resource_get_user_data(res));
 		wl_resource *s = wl_resource_create(client, &wp_linux_drm_syncobj_surface_v1_interface, wl_resource_get_version(res), id);
-		wl_resource_set_implementation(s, &kSyncSurfaceIface, nullptr, nullptr);
+		wl_resource_set_implementation(s, &kSyncSurfaceIface, server, nullptr);
 	},
 	[](wl_client *client, wl_resource *res, uint32_t id, int32_t fd) {
-		::close(fd);
 		wl_resource *tl = wl_resource_create(client, &wp_linux_drm_syncobj_timeline_v1_interface, wl_resource_get_version(res), id);
-		wl_resource_set_implementation(tl, &kTimelineIface, nullptr, nullptr);
+		auto *ts = new TimelineState{fd};
+		wl_resource_set_implementation(tl, &kTimelineIface, ts,
+			[](wl_resource *r) { delete static_cast<TimelineState *>(wl_resource_get_user_data(r)); });
 	},
 };
 
@@ -163,7 +197,10 @@ const struct wl_interface kViewporterIface = {
 
 const struct wl_surface_interface kSurfaceIface = {
 	[](wl_client *, wl_resource *res) { wl_resource_destroy(res); },
-	[](wl_client *, wl_resource *, wl_resource *, int32_t, int32_t) {},
+	[](wl_client *, wl_resource *res, wl_resource *buf, int32_t, int32_t) {
+		auto *server = static_cast<MockServer *>(wl_resource_get_user_data(res));
+		server->detached_null = (buf == nullptr);
+	},
 	[](wl_client *, wl_resource *, int32_t, int32_t, int32_t, int32_t) {},
 	[](wl_client *client, wl_resource *res, uint32_t callback_id) {
 		auto *server = static_cast<MockServer *>(wl_resource_get_user_data(res));
@@ -174,7 +211,33 @@ const struct wl_surface_interface kSurfaceIface = {
 	},
 	[](wl_client *, wl_resource *, wl_resource *) {},
 	[](wl_client *, wl_resource *, wl_resource *) {},
-	[](wl_client *, wl_resource *) {},
+	[](wl_client *, wl_resource *res) {
+		auto *server = static_cast<MockServer *>(wl_resource_get_user_data(res));
+		if (server->detached_null && server->signal_on_detach.load() && server->pending_rel_fd >= 0 && server->render_fd >= 0) {
+			server->detached_null = false;
+			if (server->signaler.joinable())
+				server->signaler.join();
+			const int rel_fd = server->pending_rel_fd;
+			const uint64_t pt = server->pending_rel_point;
+			server->pending_rel_fd = -1;
+			server->signaler = std::thread([server, rel_fd, pt] {
+				std::this_thread::sleep_for(std::chrono::milliseconds(30));
+				drm_syncobj_handle imp{};
+				imp.fd = rel_fd;
+				if (::ioctl(server->render_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &imp) == 0) {
+					server->release_signaled.store(true, std::memory_order_release);
+					drm_syncobj_timeline_array sig{};
+					sig.handles = uint64_t(uintptr_t(&imp.handle));
+					sig.points = uint64_t(uintptr_t(&pt));
+					sig.count_handles = 1;
+					::ioctl(server->render_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &sig);
+					drm_syncobj_destroy dst{imp.handle, 0};
+					::ioctl(server->render_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &dst);
+				}
+				::close(rel_fd);
+			});
+		}
+	},
 	[](wl_client *, wl_resource *, int32_t) {},
 	[](wl_client *, wl_resource *, int32_t) {},
 	[](wl_client *, wl_resource *, int32_t, int32_t, int32_t, int32_t) {},
@@ -190,7 +253,7 @@ const struct wl_compositor_interface kCompositorIface = {
 	[](wl_client *, wl_resource *, uint32_t) {},
 };
 
-bool find_timeline_render_node(dev_t &out_dev)
+bool find_timeline_render_node(dev_t &out_dev, int &out_fd)
 {
 	DIR *dir = ::opendir("/dev/dri");
 	if (!dir)
@@ -208,12 +271,13 @@ bool find_timeline_render_node(dev_t &out_dev)
 			continue;
 		drm_get_cap cap{DRM_CAP_SYNCOBJ_TIMELINE, 0};
 		const bool ok = ::ioctl(fd, DRM_IOCTL_GET_CAP, &cap) == 0 && cap.value != 0;
-		::close(fd);
 		if (ok) {
 			out_dev = st.st_rdev;
+			out_fd = fd;
 			found = true;
 			break;
 		}
+		::close(fd);
 	}
 	::closedir(dir);
 	return found;
@@ -317,7 +381,7 @@ raven_vulkan_swapchain valid_record(uint32_t width, uint32_t height, uint32_t st
 int main()
 {
 	MockServer server;
-	if (!find_timeline_render_node(server.render_dev)) {
+	if (!find_timeline_render_node(server.render_dev, server.render_fd)) {
 		std::fprintf(stderr, "no /dev/dri/renderD* with timeline syncobj; skipping\n");
 		return 0;
 	}
@@ -542,6 +606,35 @@ int main()
 					dmabuf.destroy_swapchain(*fifo_sc, close_fds, release_host);
 					for (const int fd : close_fds)
 						::close(fd);
+				}
+				// 11. destroy_swapchain must wait for a compositor release fence submitted after the detach commit.
+				if (exit_code == 0 && surf) {
+					auto rel_rec = valid_record(kW, kH, kStride, kSize);
+					auto rel_sc = dmabuf.create_swapchain(11, rel_rec, fresh_fd, &why);
+					if (!rel_sc || !dmabuf.attach_surface(*rel_sc, host)) {
+						std::fprintf(stderr, "FAIL: release-wait setup failed\n");
+						exit_code = 29;
+					} else {
+						bool wake = false;
+						if (dmabuf.commit(*rel_sc, 0, -1, wake) != VK_SUCCESS) {
+							std::fprintf(stderr, "FAIL: release-wait commit failed\n");
+							exit_code = 30;
+						} else {
+							wl_display_roundtrip(client);
+							server.release_signaled.store(false);
+							server.signal_on_detach.store(true);
+							std::vector<int> close_fds;
+							bool release_host = false;
+							dmabuf.destroy_swapchain(*rel_sc, close_fds, release_host);
+							for (const int fd : close_fds)
+								::close(fd);
+							server.signal_on_detach.store(false);
+							if (!server.release_signaled.load(std::memory_order_acquire)) {
+								std::fprintf(stderr, "FAIL: destroy_swapchain returned before compositor signaled release\n");
+								exit_code = 31;
+							}
+						}
+					}
 				}
 				if (surf)
 					wl_surface_destroy(surf);

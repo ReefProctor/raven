@@ -55,7 +55,7 @@ private:
 	bool open_target(Shown &shown);
 	void close_target(Shown &shown);
 	void settle(Shown &shown);
-	void forget(Shown &shown);
+	void forget(Shown &shown, bool wait_dmabuf = true);
 	int take_descriptor(int guest);
 #ifdef RAVEN_VULKAN_WAYLAND_DMABUF
 	bool init_dmabuf();

@@ -364,14 +364,17 @@ bool WaylandDmabuf::arm_eventfd(uint32_t handle, uint64_t point, int efd) const
 	return drm_ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_EVENTFD, &ev) == 0;
 }
 
-void WaylandDmabuf::wait_point(uint32_t handle, uint64_t point, uint64_t timeout_ns) const
+void WaylandDmabuf::wait_points(const uint32_t *handles, const uint64_t *points, uint32_t count, int64_t deadline_ns) const
 {
+	if (!count)
+		return;
 	drm_syncobj_timeline_wait wait{};
-	wait.handles = uint64_t(uintptr_t(&handle));
-	wait.points = uint64_t(uintptr_t(&point));
-	wait.timeout_nsec = int64_t(monotonic_ns() + timeout_ns);
-	wait.count_handles = 1;
-	wait.flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
+	wait.handles = uint64_t(uintptr_t(handles));
+	wait.points = uint64_t(uintptr_t(points));
+	wait.timeout_nsec = deadline_ns;
+	wait.count_handles = count;
+	// Wait for future compositor fences too; without WAIT_FOR_SUBMIT the kernel returns EINVAL before a fence exists.
+	wait.flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;
 	drm_ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &wait);
 }
 
@@ -742,16 +745,15 @@ bool WaylandDmabuf::handle_release_efd(Swapchain &sc, uint32_t image)
 	return false;
 }
 
-void WaylandDmabuf::destroy_swapchain(Swapchain &sc, std::vector<int> &deferred_close_fds, bool &release_host_surface)
+void WaylandDmabuf::detach_swapchain(Swapchain &sc)
 {
-	release_host_surface = false;
 	if (sc.frame_callback) {
 		wl_callback_destroy(sc.frame_callback);
 		sc.frame_callback = nullptr;
 	}
 	sc.frame_pending = false;
 	sc.frame_deadline = {};
-	// Detach any on-screen buffer owned by this swap chain before waiting, or the compositor will hold its release point indefinitely.
+	// Detach any on-screen buffer owned by this swap chain so the compositor signals its release point.
 	if (sc.raw_surface) {
 		const auto it = surfaces.find(sc.raw_surface);
 		if (it != surfaces.end() && (it->second.refs <= 1 || it->second.owner == sc.id) && it->second.wrapped) {
@@ -763,15 +765,44 @@ void WaylandDmabuf::destroy_swapchain(Swapchain &sc, std::vector<int> &deferred_
 			wl_display_flush(display);
 		}
 	}
-	// Wait bounded for compositor release and guest GPU completion so backing images are idle before the guest frees them.
-	constexpr uint64_t kRetireWaitNs = 500000000ULL;
+}
+
+void WaylandDmabuf::wait_swapchain_idle(const Swapchain &sc) const
+{
+	std::array<uint32_t, RAVEN_VULKAN_SWAPCHAIN_IMAGES + 1> handles{};
+	std::array<uint64_t, RAVEN_VULKAN_SWAPCHAIN_IMAGES + 1> points{};
+	uint32_t count = 0;
+	uint64_t max_acq = 0;
 	for (uint32_t i = 0; i < sc.count; ++i) {
-		if (sc.phase[i] == Swapchain::Phase::release && sc.release_handles[i])
-			wait_point(sc.release_handles[i], sc.in_flight_rel[i], kRetireWaitNs);
-		if (sc.phase[i] != Swapchain::Phase::idle && sc.acquire_handle)
-			wait_point(sc.acquire_handle, sc.in_flight_acq[i], kRetireWaitNs);
-		sc.phase[i] = Swapchain::Phase::idle;
+		if (sc.phase[i] == Swapchain::Phase::release && sc.release_handles[i]) {
+			handles[count] = sc.release_handles[i];
+			points[count] = sc.in_flight_rel[i];
+			++count;
+		}
+		if (sc.phase[i] != Swapchain::Phase::idle && sc.in_flight_acq[i] > max_acq)
+			max_acq = sc.in_flight_acq[i];
 	}
+	if (max_acq && sc.acquire_handle) {
+		handles[count] = sc.acquire_handle;
+		points[count] = max_acq;
+		++count;
+	}
+	if (!count)
+		return;
+	constexpr auto kRetireWait = std::chrono::milliseconds(150);
+	const int64_t deadline = int64_t(monotonic_ns() + uint64_t(std::chrono::nanoseconds(kRetireWait).count()));
+	wait_points(handles.data(), points.data(), count, deadline);
+}
+
+void WaylandDmabuf::destroy_swapchain(Swapchain &sc, std::vector<int> &deferred_close_fds, bool &release_host_surface, bool wait)
+{
+	release_host_surface = false;
+	if (wait) {
+		detach_swapchain(sc);
+		wait_swapchain_idle(sc);
+	}
+	for (uint32_t i = 0; i < sc.count; ++i)
+		sc.phase[i] = Swapchain::Phase::idle;
 	if (sc.raw_surface) {
 		const auto it = surfaces.find(sc.raw_surface);
 		if (it != surfaces.end()) {

@@ -924,13 +924,13 @@ void VulkanPresenter::monitor_dmabuf()
 #endif
 
 // Every object of a swap chain the runtime keeps, once the device is done with them.
-void VulkanPresenter::forget(Shown &item)
+void VulkanPresenter::forget(Shown &item, bool wait_dmabuf)
 {
 #ifdef RAVEN_VULKAN_WAYLAND_DMABUF
 	if (item.dmabuf) {
 		bool release_host = false;
 		if (dmabuf)
-			dmabuf->destroy_swapchain(*item.dmabuf, deferred_close_fds, release_host);
+			dmabuf->destroy_swapchain(*item.dmabuf, deferred_close_fds, release_host, wait_dmabuf);
 		if (release_host && windows.release) {
 			const bool shared = std::any_of(shown.begin(), shown.end(), [&](const auto &entry) {
 				return entry.second.get() != &item && entry.second->window == item.window &&
@@ -996,7 +996,7 @@ bool VulkanPresenter::dispatch(std::string_view name)
 		process.return_api(caps.eligible);
 		return true;
 	}
-	const std::lock_guard hold(lock);
+	std::unique_lock hold(lock);
 	if (is(RAVEN_VULKAN_DOOR_SWAPCHAIN)) {
 		raven_vulkan_swapchain record{};
 		uint64_t number = 0;
@@ -1060,6 +1060,17 @@ bool VulkanPresenter::dispatch(std::string_view name)
 	}
 	if (found != shown.end()) {
 #ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+		if (found->second->dmabuf && dmabuf) {
+			// Extract the swap chain and wait for compositor release outside lock so other windows and monitor_dmabuf do not stall.
+			auto node = shown.extract(found);
+			dmabuf->detach_swapchain(*node.mapped()->dmabuf);
+			hold.unlock();
+			dmabuf->wait_swapchain_idle(*node.mapped()->dmabuf);
+			hold.lock();
+			forget(*node.mapped(), false);
+			process.return_api(0);
+			return true;
+		}
 		if (!found->second->dmabuf && queue)
 #else
 		if (queue)
