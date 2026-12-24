@@ -40,6 +40,7 @@ struct MockServer {
 	std::atomic<bool> fail_next_create{false};
 	std::atomic<uint32_t> created_count{0};
 	std::atomic<uint32_t> failed_count{0};
+	std::atomic<int32_t> live_callbacks{0};
 };
 
 struct ParamsState {
@@ -160,6 +161,35 @@ const struct wl_interface kViewporterIface = {
 	"wp_viewporter", 1, 0, nullptr, 0, nullptr,
 };
 
+const struct wl_surface_interface kSurfaceIface = {
+	[](wl_client *, wl_resource *res) { wl_resource_destroy(res); },
+	[](wl_client *, wl_resource *, wl_resource *, int32_t, int32_t) {},
+	[](wl_client *, wl_resource *, int32_t, int32_t, int32_t, int32_t) {},
+	[](wl_client *client, wl_resource *res, uint32_t callback_id) {
+		auto *server = static_cast<MockServer *>(wl_resource_get_user_data(res));
+		wl_resource *cb = wl_resource_create(client, &wl_callback_interface, 1, callback_id);
+		server->live_callbacks.fetch_add(1);
+		wl_resource_set_implementation(cb, nullptr, server,
+			[](wl_resource *r) { static_cast<MockServer *>(wl_resource_get_user_data(r))->live_callbacks.fetch_sub(1); });
+	},
+	[](wl_client *, wl_resource *, wl_resource *) {},
+	[](wl_client *, wl_resource *, wl_resource *) {},
+	[](wl_client *, wl_resource *) {},
+	[](wl_client *, wl_resource *, int32_t) {},
+	[](wl_client *, wl_resource *, int32_t) {},
+	[](wl_client *, wl_resource *, int32_t, int32_t, int32_t, int32_t) {},
+	[](wl_client *, wl_resource *, int32_t, int32_t) {},
+};
+
+const struct wl_compositor_interface kCompositorIface = {
+	[](wl_client *client, wl_resource *res, uint32_t id) {
+		auto *server = static_cast<MockServer *>(wl_resource_get_user_data(res));
+		wl_resource *s = wl_resource_create(client, &wl_surface_interface, wl_resource_get_version(res), id);
+		wl_resource_set_implementation(s, &kSurfaceIface, server, nullptr);
+	},
+	[](wl_client *, wl_resource *, uint32_t) {},
+};
+
 bool find_timeline_render_node(dev_t &out_dev)
 {
 	DIR *dir = ::opendir("/dev/dri");
@@ -248,6 +278,11 @@ int main()
 	wl_global_create(server.display, &kViewporterIface, 1, &server,
 		[](wl_client *client, void *, uint32_t version, uint32_t id) {
 			wl_resource_create(client, &kViewporterIface, int(version), id);
+		});
+	wl_global_create(server.display, &wl_compositor_interface, 4, &server,
+		[](wl_client *client, void *data, uint32_t version, uint32_t id) {
+			wl_resource *res = wl_resource_create(client, &wl_compositor_interface, int(version), id);
+			wl_resource_set_implementation(res, &kCompositorIface, data, nullptr);
 		});
 	wl_client_create(server.display, sv[0]);
 	std::thread loop([&] { wl_display_run(server.display); });
@@ -347,6 +382,62 @@ int main()
 				std::fprintf(stderr, "FAIL: unexpected server counts failed=%u created=%u err=%d\n",
 					server.failed_count.load(), server.created_count.load(), wl_display_get_error(client));
 				exit_code = 20;
+			}
+			// 10. FIFO frame callback must expire after kFifoFrameTimeout if compositor never sends done.
+			if (exit_code == 0) {
+				wl_compositor *comp = nullptr;
+				wl_registry *reg = wl_display_get_registry(client);
+				static const wl_registry_listener reg_listener{
+					[](void *data, wl_registry *r, uint32_t name, const char *iface, uint32_t ver) {
+						if (std::strcmp(iface, wl_compositor_interface.name) == 0)
+							*static_cast<wl_compositor **>(data) =
+								static_cast<wl_compositor *>(wl_registry_bind(r, name, &wl_compositor_interface, std::min(ver, 4u)));
+					},
+					[](void *, wl_registry *, uint32_t) {},
+				};
+				wl_registry_add_listener(reg, &reg_listener, &comp);
+				wl_display_roundtrip(client);
+				wl_surface *surf = comp ? wl_compositor_create_surface(comp) : nullptr;
+				auto fifo_rec = valid_record(kW, kH, kStride, kSize);
+				fifo_rec.present_mode = VK_PRESENT_MODE_FIFO_KHR;
+				auto fifo_sc = dmabuf.create_swapchain(10, fifo_rec, fresh_fd, &why);
+				raven::HostSurface host{client, surf, raven::HostPlatform::wayland};
+				if (!surf || !fifo_sc || !dmabuf.attach_surface(*fifo_sc, host)) {
+					std::fprintf(stderr, "FAIL: fifo surface setup failed\n");
+					exit_code = 21;
+				} else {
+					bool wake = false;
+					const VkResult r0 = dmabuf.commit(*fifo_sc, 0, -1, wake);
+					wl_display_roundtrip(client);
+					if (r0 != VK_SUCCESS || !wake || !fifo_sc->frame_pending || server.live_callbacks.load() != 1) {
+						std::fprintf(stderr, "FAIL: fifo commit did not arm frame callback (r=%d pending=%d cbs=%d)\n",
+							int(r0), int(fifo_sc->frame_pending), server.live_callbacks.load());
+						exit_code = 22;
+					} else if (dmabuf.expire_frame_wait(*fifo_sc, fifo_sc->frame_deadline - std::chrono::milliseconds(1)) ||
+						!fifo_sc->frame_pending) {
+						std::fprintf(stderr, "FAIL: fifo frame wait expired before deadline\n");
+						exit_code = 23;
+					} else if (!dmabuf.expire_frame_wait(*fifo_sc, fifo_sc->frame_deadline) || fifo_sc->frame_pending ||
+						fifo_sc->frame_callback != nullptr) {
+						std::fprintf(stderr, "FAIL: fifo frame wait did not expire at deadline\n");
+						exit_code = 24;
+					} else if (dmabuf.commit(*fifo_sc, 1, -1, wake) != VK_SUCCESS || !fifo_sc->frame_pending ||
+						!fifo_sc->frame_callback) {
+						std::fprintf(stderr, "FAIL: second fifo commit failed after timeout expiry\n");
+						exit_code = 25;
+					}
+					std::vector<int> close_fds;
+					bool release_host = false;
+					dmabuf.destroy_swapchain(*fifo_sc, close_fds, release_host);
+					for (const int fd : close_fds)
+						::close(fd);
+				}
+				if (surf)
+					wl_surface_destroy(surf);
+				if (comp)
+					wl_compositor_destroy(comp);
+				wl_registry_destroy(reg);
+				wl_display_roundtrip(client);
 			}
 		}
 	}

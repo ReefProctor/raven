@@ -4,6 +4,7 @@
 #include "graphics/vulkan_inprocess.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -52,6 +53,7 @@ public:
 		std::array<uint32_t, RAVEN_VULKAN_SWAPCHAIN_IMAGES> completed{};
 		wl_callback *frame_callback = nullptr;
 		bool frame_pending = false;
+		std::chrono::steady_clock::time_point frame_deadline{};
 		raven_vulkan_ring *ring = nullptr;
 		uint32_t *bell = nullptr;
 	};
@@ -76,8 +78,13 @@ public:
 	// Commits one image with explicit acquire/release points. Takes ownership of sync_fd (>= 0).
 	VkResult commit(Swapchain &sc, uint32_t image, int sync_fd, bool &wake_monitor);
 
+	static constexpr auto kFifoFrameTimeout = std::chrono::milliseconds(100);
+
 	// Releases one image immediately without committing (for example while the window is hidden).
 	static void publish_free(Swapchain &sc, uint32_t image);
+
+	// Cancels a pending FIFO frame callback once its deadline passes so hidden or occluded windows do not hang.
+	bool expire_frame_wait(Swapchain &sc, std::chrono::steady_clock::time_point now);
 
 	// Waits bounded for in-flight points, tears down buffers/syncobjs, and returns release_efds for deferred close.
 	void destroy_swapchain(Swapchain &sc, std::vector<int> &deferred_close_fds, bool &release_host_surface);

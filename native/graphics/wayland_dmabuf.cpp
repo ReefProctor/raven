@@ -664,6 +664,7 @@ VkResult WaylandDmabuf::commit(Swapchain &sc, uint32_t image, int sync_fd, bool 
 					swapchain->frame_callback = nullptr;
 				wl_callback_destroy(cb);
 				swapchain->frame_pending = false;
+				swapchain->frame_deadline = {};
 				if (swapchain->bell) {
 					std::atomic_ref(*swapchain->bell).fetch_add(1, std::memory_order_release);
 					::syscall(SYS_futex, swapchain->bell, FUTEX_WAKE, 1, nullptr, nullptr, 0);
@@ -672,6 +673,7 @@ VkResult WaylandDmabuf::commit(Swapchain &sc, uint32_t image, int sync_fd, bool 
 		};
 		wl_callback_add_listener(sc.frame_callback, &frame_listener, &sc);
 		sc.frame_pending = true;
+		sc.frame_deadline = std::chrono::steady_clock::now() + kFifoFrameTimeout;
 		wake_monitor = true;
 	}
 
@@ -683,6 +685,19 @@ VkResult WaylandDmabuf::commit(Swapchain &sc, uint32_t image, int sync_fd, bool 
 	st.owner = sc.id;
 	wl_display_flush(display);
 	return VK_SUCCESS;
+}
+
+bool WaylandDmabuf::expire_frame_wait(Swapchain &sc, std::chrono::steady_clock::time_point now)
+{
+	if (!sc.frame_pending || now < sc.frame_deadline)
+		return false;
+	if (sc.frame_callback) {
+		wl_callback_destroy(sc.frame_callback);
+		sc.frame_callback = nullptr;
+	}
+	sc.frame_pending = false;
+	sc.frame_deadline = {};
+	return true;
 }
 
 bool WaylandDmabuf::handle_release_efd(Swapchain &sc, uint32_t image)
@@ -717,6 +732,7 @@ void WaylandDmabuf::destroy_swapchain(Swapchain &sc, std::vector<int> &deferred_
 		sc.frame_callback = nullptr;
 	}
 	sc.frame_pending = false;
+	sc.frame_deadline = {};
 	// Detach any on-screen buffer owned by this swap chain before waiting, or the compositor will hold its release point indefinitely.
 	if (sc.raw_surface) {
 		const auto it = surfaces.find(sc.raw_surface);

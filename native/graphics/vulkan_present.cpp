@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <cstddef>
 #include <cstring>
@@ -636,7 +637,8 @@ void VulkanPresenter::serve()
 								item->dmabuf->frame_callback = nullptr;
 							}
 							item->dmabuf->frame_pending = false;
-						} else {
+							item->dmabuf->frame_deadline = {};
+						} else if (!dmabuf || !dmabuf->expire_frame_wait(*item->dmabuf, std::chrono::steady_clock::now())) {
 							continue;
 						}
 					}
@@ -807,6 +809,7 @@ void VulkanPresenter::monitor_dmabuf()
 		bool need_wl = false;
 		wl_display *wl_disp = nullptr;
 		wl_event_queue *wl_q = nullptr;
+		std::optional<std::chrono::steady_clock::time_point> next_deadline;
 		watches.clear();
 		pfds.clear();
 		{
@@ -823,16 +826,30 @@ void VulkanPresenter::monitor_dmabuf()
 					wl_display_dispatch_queue_pending(wl_disp, wl_q);
 			}
 			pfds.push_back({dmabuf_wake_efd, POLLIN, 0});
+			const auto now = std::chrono::steady_clock::now();
+			bool expired_any = false;
 			for (auto &[id, item] : shown) {
 				if (!item->dmabuf)
 					continue;
-				if (item->dmabuf->frame_pending)
-					need_wl = true;
+				if (item->dmabuf->frame_pending) {
+					if (dmabuf && dmabuf->expire_frame_wait(*item->dmabuf, now)) {
+						expired_any = true;
+					} else {
+						need_wl = true;
+						if (!next_deadline || item->dmabuf->frame_deadline < *next_deadline)
+							next_deadline = item->dmabuf->frame_deadline;
+					}
+				}
 				for (uint32_t i = 0; i < item->dmabuf->count; ++i)
 					if (item->dmabuf->release_efds[i] >= 0) {
 						watches.push_back({id, i, item->dmabuf->release_efds[i]});
 						pfds.push_back({item->dmabuf->release_efds[i], POLLIN, 0});
 					}
+			}
+			if (expired_any && ring_memory) {
+				auto *const bell = reinterpret_cast<uint32_t *>(ring_memory);
+				std::atomic_ref(*bell).fetch_add(1, std::memory_order_release);
+				::syscall(SYS_futex, bell, FUTEX_WAKE, 1, nullptr, nullptr, 0);
 			}
 		}
 		int wl_pfd_index = -1;
@@ -851,7 +868,13 @@ void VulkanPresenter::monitor_dmabuf()
 				continue;
 			}
 		}
-		const int ready = ::poll(pfds.data(), nfds_t(pfds.size()), -1);
+		int poll_timeout = -1;
+		if (next_deadline) {
+			const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+				*next_deadline - std::chrono::steady_clock::now()).count();
+			poll_timeout = remaining <= 0 ? 1 : int(std::min<int64_t>(remaining + 1, INT_MAX));
+		}
+		const int ready = ::poll(pfds.data(), nfds_t(pfds.size()), poll_timeout);
 		if (prepared) {
 			if (ready > 0 && (pfds[wl_pfd_index].revents & POLLIN))
 				wl_display_read_events(wl_disp);
