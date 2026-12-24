@@ -3141,7 +3141,7 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 			// A call that reaches no window or drawing is answered without the desktop lock, as one beside the turn is: the process's
 			// own state (its environment, modules, resources, memory, objects and heaps) and the runtime's registry, whose handlers reach
 			// the desktop only through the kernel's hooks, which take the lock themselves (see ApiRegistry::set_desktop).
-			const bool graphics_call = api_name.starts_with("vk"), kernel_call = api_registry.kernel(api_name);
+			const bool graphics_call = api_name.starts_with("vk") || api_name.starts_with("raven_vulkan_"), kernel_call = api_registry.kernel(api_name);
 			const bool own_first = !graphics_call && !kernel_call && !desktop_api.has(api_name);
 			const bool own_call = own_first && api_registry.has(api_name) && !api_registry.desktop(api_name);
 			std::optional<DesktopScope> desktop_scope;
@@ -4024,8 +4024,9 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 			throw std::runtime_error("a served call came from an unknown stub");
 		const ServedThreadScope thread_scope(environment, process.serving_teb());
 		api_in_progress = found->second.c_str();
-		// A Vulkan call leaves the desktop alone, as in the trap path.
-		const bool graphics_call = found->second.starts_with("vk"), kernel_call = api_registry.kernel(found->second);
+		// A Vulkan call leaves the desktop alone, as in the trap path. The presenter asks for the desktop with its own lock held, so its
+		// doors take that lock first too.
+		const bool graphics_call = found->second.starts_with("vk") || found->second.starts_with("raven_vulkan_"), kernel_call = api_registry.kernel(found->second);
 		const bool own_call = !desktop_api.has(found->second) && api_registry.has(found->second) && !api_registry.desktop(found->second);
 		std::optional<DesktopScope> desktop_scope;
 		std::optional<WindowCallScope> window_scope;
