@@ -83,9 +83,11 @@ unsigned int raven_entry(void)
 {
 	const int end_waiter = argument("ended");
 	const int overlap = argument("overlap");
+	const int fifo_timeout = argument("fifo-timeout");
 	const uint32_t targets = argument("mixed") ? 2 : 1;
-	HWND windows[2] = {CreateWindowExW(0, L"STATIC", L"hidden", WS_OVERLAPPEDWINDOW | (overlap ? WS_VISIBLE : 0), 0, 0,
-		overlap ? 320 : 96, overlap ? 240 : 72, NULL, NULL, NULL, NULL), NULL};
+	const int shown_first = overlap || fifo_timeout;
+	HWND windows[2] = {CreateWindowExW(0, L"STATIC", L"hidden", WS_OVERLAPPEDWINDOW | (shown_first ? WS_VISIBLE : 0), 0, 0,
+		shown_first ? 320 : 96, shown_first ? 240 : 72, NULL, NULL, NULL, NULL), NULL};
 	if (targets == 2)
 		windows[1] = CreateWindowExW(0, L"STATIC", L"shown", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 320, 240, NULL, NULL, NULL, NULL);
 	if (!windows[0] || !windows[targets - 1]) return 1;
@@ -226,6 +228,74 @@ unsigned int raven_entry(void)
 		Sleep(50);
 		#undef PRESENT_N
 		vkDestroySwapchainKHR(device, dma, 0);
+		vkDestroyCommandPool(device, cpool, 0);
+		vkDestroyFence(device, f, 0);
+		vkDestroyDevice(device, 0);
+		vkDestroySurfaceKHR(instance, surfaces[0], 0);
+		vkDestroyInstance(instance, 0);
+		DestroyWindow(windows[0]);
+		return 0;
+	}
+	if (fifo_timeout) {
+		/* Minimize a shown FIFO dmabuf window so the compositor stops sending frame callbacks, then present more frames than
+		 * swapchain images. Without the monitor timeout and bell wake, acquire blocks past its 1.5 s bound. */
+		for (int t = 0; t < 10; ++t) {
+			MSG msg;
+			while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+				TranslateMessage(&msg);
+				DispatchMessageW(&msg);
+			}
+			Sleep(10);
+		}
+		VkQueue q = VK_NULL_HANDLE;
+		vkGetDeviceQueue(device, family, 0, &q);
+		VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+		VkFence f = VK_NULL_HANDLE;
+		if (vkCreateFence(device, &fi, 0, &f) != VK_SUCCESS) return 60;
+		VkCommandPoolCreateInfo pi_pool = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, 0, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, family};
+		VkCommandPool cpool = VK_NULL_HANDLE;
+		VkCommandBuffer cbuf = VK_NULL_HANDLE;
+		if (vkCreateCommandPool(device, &pi_pool, 0, &cpool) != VK_SUCCESS) return 60;
+		VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, 0, cpool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+		if (vkAllocateCommandBuffers(device, &cai, &cbuf) != VK_SUCCESS) return 60;
+		VkSwapchainCreateInfoKHR fifo_info = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, 0, 0, surfaces[0], caps[0].minImageCount + 1,
+			VK_FORMAT_B8G8R8A8_UNORM, chosen[0].colorSpace, caps[0].currentExtent, 1,
+			VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, 0,
+			caps[0].currentTransform, VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_PRESENT_MODE_FIFO_KHR, VK_TRUE, 0};
+		VkSwapchainKHR sw = VK_NULL_HANDLE;
+		if (vkCreateSwapchainKHR(device, &fifo_info, 0, &sw) != VK_SUCCESS) return 61;
+		VkImage imgs[16];
+		uint32_t ic = 16;
+		if (vkGetSwapchainImagesKHR(device, sw, &ic, imgs) != VK_SUCCESS || ic < 2) return 61;
+		for (uint32_t k = 0; k < ic + 5; ++k) {
+			if (k == 2) {
+				ShowWindow(windows[0], SW_MINIMIZE);
+				for (int t = 0; t < 5; ++t) {
+					MSG msg;
+					while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+						TranslateMessage(&msg);
+						DispatchMessageW(&msg);
+					}
+					Sleep(10);
+				}
+			}
+			uint32_t idx = 0;
+			if (!usable(vkAcquireNextImageKHR(device, sw, 1500000000ULL, VK_NULL_HANDLE, f, &idx), 1) || idx >= ic ||
+				vkWaitForFences(device, 1, &f, VK_TRUE, UINT64_MAX) != VK_SUCCESS || vkResetFences(device, 1, &f) != VK_SUCCESS)
+				return 62;
+			VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+			VkImageMemoryBarrier bar = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, 0, 0, 0, VK_IMAGE_LAYOUT_UNDEFINED,
+				VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, imgs[idx],
+				{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+			if (vkResetCommandBuffer(cbuf, 0) != VK_SUCCESS || vkBeginCommandBuffer(cbuf, &bi) != VK_SUCCESS) return 63;
+			vkCmdPipelineBarrier(cbuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, 0, 0, 0, 1, &bar);
+			VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, 0, 0, 0, 0, 1, &cbuf, 0, 0};
+			if (vkEndCommandBuffer(cbuf) != VK_SUCCESS || vkQueueSubmit(q, 1, &si, 0) != VK_SUCCESS || vkQueueWaitIdle(q) != VK_SUCCESS)
+				return 63;
+			VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, 0, 0, 0, 1, &sw, &idx, 0};
+			if (!usable(vkQueuePresentKHR(q, &pi), 1)) return 64;
+		}
+		vkDestroySwapchainKHR(device, sw, 0);
 		vkDestroyCommandPool(device, cpool, 0);
 		vkDestroyFence(device, f, 0);
 		vkDestroyDevice(device, 0);

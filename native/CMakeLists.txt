@@ -9802,6 +9802,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
                         add_test(NAME native_vulkan_dmabuf_overlap_x64 COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/native-vulkan-dmabuf-present.py
                             $<TARGET_FILE:raven> ${VULKAN_FIXTURES}/hidden-present64.exe ${CMAKE_CURRENT_BINARY_DIR}/vulkan-dmabuf-overlap overlap)
                         set_tests_properties(native_vulkan_dmabuf_overlap_x64 PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+                        add_test(NAME native_vulkan_dmabuf_fifo_timeout_x64 COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/native-vulkan-dmabuf-present.py
+                            $<TARGET_FILE:raven> ${VULKAN_FIXTURES}/hidden-present64.exe ${CMAKE_CURRENT_BINARY_DIR}/vulkan-dmabuf-fifo-timeout fifo-timeout)
+                        set_tests_properties(native_vulkan_dmabuf_fifo_timeout_x64 PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
                     endif()
                 endif()
                 # A host file picked in the file dialog: the program may read what it opened and write what it saved, nothing more.
