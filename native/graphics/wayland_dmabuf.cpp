@@ -19,6 +19,7 @@
 #include <drm/drm_fourcc.h>
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <linux/magic.h>
 #include <string>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
@@ -26,6 +27,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 namespace raven {
@@ -86,6 +88,12 @@ void drain_eventfd(int efd)
 	uint64_t value = 0;
 	while (::read(efd, &value, sizeof value) == sizeof value) {
 	}
+}
+
+bool is_dmabuf_fd(int fd)
+{
+	struct statfs fs{};
+	return ::fstatfs(fd, &fs) == 0 && static_cast<unsigned long>(fs.f_type) == DMA_BUF_MAGIC;
 }
 
 struct FormatTableEntry {
@@ -447,6 +455,12 @@ std::unique_ptr<WaylandDmabuf::Swapchain> WaylandDmabuf::create_swapchain(uint64
 			cleanup();
 			return reject("failed to import guest dmabuf fd");
 		}
+		if (!is_dmabuf_fd(fd)) {
+			::close(fd);
+			destroy_params();
+			cleanup();
+			return reject("fd is not a dma-buf");
+		}
 		// dma-buf fds report their exact backing size via lseek(SEEK_END); non-seekable fds fail with ESPIPE.
 		const off_t actual_size = ::lseek(fd, 0, SEEK_END);
 		if (actual_size <= 0 || uint64_t(actual_size) > kMaxBufferBytes) {
@@ -466,16 +480,20 @@ std::unique_ptr<WaylandDmabuf::Swapchain> WaylandDmabuf::create_swapchain(uint64
 		for (uint32_t p = 0; p < record.plane_count; ++p) {
 			const uint32_t stride = record.strides[i][p];
 			const uint32_t offset = record.offsets[i][p];
-			if (stride == 0 || stride > kMaxStride || uint64_t(offset) >= fd_bytes) {
+			const uint64_t end_row = uint64_t(offset) + uint64_t(stride);
+			const uint64_t end_plane = uint64_t(offset) + uint64_t(stride) * uint64_t(record.height);
+			// Mirror KWin's LinuxDmaBufV1ClientBuffer::test() bounds to avoid a fatal out_of_bounds protocol error.
+			if (stride == 0 || stride > kMaxStride || uint64_t(offset) >= fd_bytes ||
+				end_row > UINT32_MAX || end_plane > UINT32_MAX) {
 				planes_valid = false;
 				break;
 			}
 			if (p == 0) {
-				if (stride < record.width * 4u || uint64_t(offset) + uint64_t(stride) * uint64_t(record.height) > fd_bytes) {
+				if (stride < record.width * 4u || end_plane > fd_bytes) {
 					planes_valid = false;
 					break;
 				}
-			} else if (uint64_t(offset) + uint64_t(stride) > fd_bytes) {
+			} else if (end_row > fd_bytes) {
 				planes_valid = false;
 				break;
 			}

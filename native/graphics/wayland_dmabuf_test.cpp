@@ -230,6 +230,66 @@ int make_memfd(size_t bytes)
 	return fd;
 }
 
+int open_dumb_card()
+{
+	DIR *dir = ::opendir("/dev/dri");
+	if (!dir)
+		return -1;
+	int found = -1;
+	while (dirent *ent = ::readdir(dir)) {
+		if (std::strncmp(ent->d_name, "card", 4) != 0)
+			continue;
+		const std::string path = std::string("/dev/dri/") + ent->d_name;
+		const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		drm_mode_create_dumb dumb{};
+		dumb.width = 64;
+		dumb.height = 64;
+		dumb.bpp = 32;
+		if (::ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb) == 0) {
+			drm_prime_handle prime{};
+			prime.handle = dumb.handle;
+			prime.flags = DRM_CLOEXEC | DRM_RDWR;
+			const bool ok = ::ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime) == 0 && prime.fd >= 0;
+			if (ok)
+				::close(prime.fd);
+			drm_mode_destroy_dumb destroy{dumb.handle};
+			::ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+			if (ok) {
+				found = fd;
+				break;
+			}
+		}
+		::close(fd);
+	}
+	::closedir(dir);
+	return found;
+}
+
+int make_dmabuf(int card_fd, uint32_t width, uint32_t height, uint32_t *out_stride = nullptr, size_t *out_size = nullptr)
+{
+	drm_mode_create_dumb dumb{};
+	dumb.width = width;
+	dumb.height = height;
+	dumb.bpp = 32;
+	if (::ioctl(card_fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb) != 0)
+		return -1;
+	drm_prime_handle prime{};
+	prime.handle = dumb.handle;
+	prime.flags = DRM_CLOEXEC | DRM_RDWR;
+	const int ret = ::ioctl(card_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime);
+	drm_mode_destroy_dumb destroy{dumb.handle};
+	::ioctl(card_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+	if (ret != 0 || prime.fd < 0)
+		return -1;
+	if (out_stride)
+		*out_stride = dumb.pitch;
+	if (out_size)
+		*out_size = size_t(dumb.size);
+	return prime.fd;
+}
+
 raven_vulkan_swapchain valid_record(uint32_t width, uint32_t height, uint32_t stride, size_t size)
 {
 	raven_vulkan_swapchain r{};
@@ -292,14 +352,33 @@ int main()
 		return 2;
 
 	int exit_code = 0;
+	const int card_fd = open_dumb_card();
+	if (card_fd < 0) {
+		std::fprintf(stderr, "no /dev/dri/card* with dumb PRIME export; skipping\n");
+		wl_display_disconnect(client);
+		wl_display_terminate(server.display);
+		loop.join();
+		wl_display_destroy(server.display);
+		return 0;
+	}
 	{
 		raven::WaylandDmabuf dmabuf;
 		if (!dmabuf.init(client)) {
 			std::fprintf(stderr, "WaylandDmabuf::init failed\n");
 			exit_code = 3;
 		} else {
-			constexpr uint32_t kW = 64, kH = 64, kStride = kW * 4, kSize = kStride * kH;
-			const auto fresh_fd = [&](int) { return make_memfd(kSize); };
+			constexpr uint32_t kW = 64, kH = 64;
+			uint32_t kStride = kW * 4;
+			size_t kSize = kStride * kH;
+			{
+				const int probe = make_dmabuf(card_fd, kW, kH, &kStride, &kSize);
+				if (probe < 0) {
+					std::fprintf(stderr, "FAIL: could not allocate test dmabuf\n");
+					return 4;
+				}
+				::close(probe);
+			}
+			const auto fresh_fd = [&](int) { return make_dmabuf(card_fd, kW, kH); };
 			const char *why = nullptr;
 
 			// 1. Wrong stride: narrower than width * 4 must be rejected before Wayland sees it.
@@ -352,6 +431,38 @@ int main()
 			}, &why) != nullptr) {
 				std::fprintf(stderr, "FAIL: pipe fd was accepted\n");
 				exit_code = 16;
+			}
+			// 7b. memfd (seekable, right size, but not a dma-buf) must be rejected.
+			auto memfd_rec = valid_record(kW, kH, kStride, kSize);
+			if (dmabuf.create_swapchain(71, memfd_rec, [&](int) { return make_memfd(kSize); }, &why) != nullptr) {
+				std::fprintf(stderr, "FAIL: non-dmabuf memfd was accepted\n");
+				exit_code = 26;
+			}
+			// 7c. Plane whose offset + stride * height > UINT32_MAX (while offset + stride <= fd_bytes) must be rejected.
+			uint32_t big_stride = 0;
+			size_t big_size = 0;
+			const int big_probe = make_dmabuf(card_fd, 512, 256, &big_stride, &big_size);
+			if (big_probe >= 0) {
+				::close(big_probe);
+				auto ovf_plane = valid_record(1, 16384, 4, big_size);
+				ovf_plane.plane_count = 2;
+				for (uint32_t i = 0; i < ovf_plane.count; ++i) {
+					ovf_plane.offsets[i][0] = 0;
+					ovf_plane.strides[i][0] = 4;
+					ovf_plane.offsets[i][1] = 0;
+					ovf_plane.strides[i][1] = 262144; // 262144 * 16384 == 2^32 > UINT32_MAX, <= 512 KiB single row
+				}
+				if (dmabuf.create_swapchain(72, ovf_plane, [&](int) { return make_dmabuf(card_fd, 512, 256); }, &why) != nullptr) {
+					std::fprintf(stderr, "FAIL: plane with stride*height > UINT32_MAX was accepted\n");
+					exit_code = 27;
+				}
+				// 7d. Plane with offset + stride > UINT32_MAX must be rejected.
+				auto ovf_row = valid_record(kW, kH, kStride, kSize);
+				ovf_row.offsets[0][0] = UINT32_MAX - 16;
+				if (dmabuf.create_swapchain(73, ovf_row, fresh_fd, &why) != nullptr) {
+					std::fprintf(stderr, "FAIL: plane with offset+stride > UINT32_MAX was accepted\n");
+					exit_code = 28;
+				}
 			}
 			// 8. Compositor sends zwp_linux_buffer_params_v1.failed: must return nullptr WITHOUT killing wl_display.
 			server.fail_next_create.store(true);
@@ -442,6 +553,7 @@ int main()
 		}
 	}
 
+	::close(card_fd);
 	wl_display_disconnect(client);
 	wl_display_terminate(server.display);
 	loop.join();
