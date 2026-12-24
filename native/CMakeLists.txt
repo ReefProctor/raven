@@ -9798,6 +9798,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
                     add_test(NAME native_vulkan_mixed_present_x64 COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/native-vulkan-mixed-present.py
                         $<TARGET_FILE:raven> ${VULKAN_FIXTURES}/hidden-present64.exe ${CMAKE_CURRENT_BINARY_DIR}/vulkan-mixed-present)
                     set_tests_properties(native_vulkan_mixed_present_x64 PROPERTIES TIMEOUT 60 ENVIRONMENT "${RAVEN_PRESENT_VALIDATION}")
+                    if(TARGET raven-vulkan-linux)
+                        add_test(NAME native_vulkan_dmabuf_overlap_x64 COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/native-vulkan-dmabuf-present.py
+                            $<TARGET_FILE:raven> ${VULKAN_FIXTURES}/hidden-present64.exe ${CMAKE_CURRENT_BINARY_DIR}/vulkan-dmabuf-overlap overlap)
+                        set_tests_properties(native_vulkan_dmabuf_overlap_x64 PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+                    endif()
                 endif()
                 # A host file picked in the file dialog: the program may read what it opened and write what it saved, nothing more.
                 if(TARGET raven_wayland AND TARGET picker_fixture AND RAVEN_CONTROLS_COMPONENT_DIR AND RAVEN_LABWC AND RAVEN_WLRCTL AND RAVEN_WTYPE)
