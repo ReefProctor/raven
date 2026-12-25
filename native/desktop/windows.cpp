@@ -649,7 +649,8 @@ void NativeWindows::deliver_pending()
 	for (auto remaining=pending_events.size();remaining && !pending_events.empty();--remaining) {
 		const auto event = pending_events.front();
 		pending_events.pop_front();
-		const bool keyboard=event.kind==DesktopEventKind::key || event.kind==DesktopEventKind::modifiers || event.kind==DesktopEventKind::keymap;
+		const bool keyboard=event.kind==DesktopEventKind::key || event.kind==DesktopEventKind::modifiers || event.kind==DesktopEventKind::keymap ||
+			event.kind==DesktopEventKind::composition;
 		if (const auto owning=input_thread(event); (owning && me && owning!=me) || (keyboard && keyboard_left)) {
 			pending_events.push_back(event);
 			keyboard_left=keyboard_left || keyboard;
@@ -668,7 +669,7 @@ void NativeWindows::deliver_pending()
 static uint32_t event_kinds(const DesktopEvent &event)
 {
 	switch (event.kind) {
-	case DesktopEventKind::key: case DesktopEventKind::modifiers: return 1;
+	case DesktopEventKind::key: case DesktopEventKind::modifiers: case DesktopEventKind::composition: return 1;
 	case DesktopEventKind::pointer_motion: return 2;
 	case DesktopEventKind::pointer_button: case DesktopEventKind::pointer_wheel: return 4;
 	case DesktopEventKind::pointer_relative: return 0x400;
@@ -920,14 +921,27 @@ void NativeWindows::update_warp_lock(bool warped)
 void NativeWindows::show_cursor()
 {
 	if (!presentation.cursor) return;
-	// A cursor that is not a system one (made from a bitmap, or a resource of a module) shows as the arrow.
 	uint32_t shape=32512;
+	std::shared_ptr<const CursorPicture> picture;
+	const auto *cursor=std::as_const(objects).icon(current_cursor);
 	if (cursor_count<0 || !current_cursor) shape=0;
-	else if (current_cursor>=desktop_stock_cursor && current_cursor<desktop_stock_cursor+desktop_stock_cursor_count)
-		shape=uint32_t(32512+current_cursor-desktop_stock_cursor);
+	else if (cursor && cursor->system) shape=cursor->system;
+	else if (cursor && cursor->animation) picture=cursor->animation;
+	else if (cursor) {
+		// A handle is never given out twice, so the picture made for it stays right.
+		if (pictured_cursor!=current_cursor) {
+			const auto &image=cursor->image.color;
+			CursorPicture made;
+			made.frames.push_back(cursor_frame(cursor->image,cursor->cursor ? cursor->hotspot_x : image.width/2,
+				cursor->cursor ? cursor->hotspot_y : image.height/2));
+			cursor_picture=std::make_shared<const CursorPicture>(std::move(made));
+			pictured_cursor=current_cursor;
+		}
+		picture=cursor_picture;
+	}
 	static const bool trace=std::getenv("RAVEN_TRACE_CURSOR")!=nullptr;
 	if (trace) fprintf(stderr,"cursor %llx count %d shape %u\n",(unsigned long long)current_cursor,cursor_count,shape);
-	presentation.cursor(shape);
+	presentation.cursor(shape,std::move(picture));
 }
 
 void NativeWindows::flush_dirty(bool force)
@@ -1131,11 +1145,6 @@ struct MessageLayout { size_t size, message, wparam, lparam, time, x, y, pointer
 static MessageLayout message_layout(bool narrow)
 {
 	return narrow ? MessageLayout{28,4,8,12,16,20,24,4} : MessageLayout{48,8,16,24,32,36,40,8};
-}
-
-static uint32_t message_time()
-{
-	return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 void NativeWindows::raw_report(uint64_t target,RawReport report)
@@ -1345,10 +1354,12 @@ std::optional<uint64_t> NativeWindows::send_foreign(uint64_t window,uint32_t mes
 		if (size) data=process.read_memory(pointer,size);
 		lparam=value;
 	}
-	// The owner may send messages of its own to windows here before it answers, as a DDE server does.
+	// The owner may send messages of its own to windows here before it answers, as a DDE server does, or hand this process a handle
+	// (DuplicateHandle into it), which only the scheduler's services take in: a wait that ends at once runs them.
 	return send_foreign_message(window,message,wparam,lparam,data,timeout,[this] {
 		serve_sent();
 		answer_foreign_sends();
+		if (block_hook) block_hook([] { return false; },std::chrono::steady_clock::now());
 	});
 }
 
@@ -1552,6 +1563,7 @@ void NativeWindows::receive(const DesktopEvent &event)
 	if (menu_event(event)) return;
 	if (event.kind==DesktopEventKind::message) { post(event.window,event.message,event.wparam,event.lparam); return; }
 	if (event.kind==DesktopEventKind::keymap) { keyboard_map.load(event.keymap); key_translation.reset(); return; }
+	if (event.kind==DesktopEventKind::composition) { receive_composition(event); return; }
 	if (event.kind==DesktopEventKind::modifiers) {
 		keyboard_map.modifiers(event.message,uint32_t(event.wparam),uint32_t(event.lparam),uint32_t(event.lparam>>32));
 		if (std::getenv("RAVEN_TRACE_KEYS"))
@@ -1630,6 +1642,7 @@ void NativeWindows::receive(const DesktopEvent &event)
 		key_down=initial; key_translation.reset();
 		if (!event.window) { set_focus(0); activate(0); }
 		else if (!focus || objects.window_root(focus)!=event.window) set_focus(event.window);
+		tell_text_place();
 		deliver_moving_keys();
 		return;
 	}
@@ -1873,12 +1886,12 @@ void NativeWindows::place_pointer(const DesktopEvent &event,uint32_t message,uin
 		queue(input,nonclient==0xa0 ? 2 : 4);
 		return;
 	}
-	// A second press of the same button on the same window within the double-click time (500 ms) and rectangle (SM_CXDOUBLECLK, 4 by 4)
+	// A second press of the same button on the same window within the double-click time and rectangle (SM_CXDOUBLECLK, 4 by 4)
 	// is a double click when the window's class asks for them (CS_DBLCLKS); the press after a double click starts over.
 	if (message==0x201 || message==0x204 || message==0x207) {
 		const auto now=message_time();
 		const auto *type=objects.window_class(window->class_id);
-		const bool again=last_press.window==target && last_press.message==message && now-last_press.time<=500 &&
+		const bool again=last_press.window==target && last_press.message==message && now-last_press.time<=double_click_time &&
 			std::abs(int64_t(x)-last_press.x)<=2 && std::abs(int64_t(y)-last_press.y)<=2;
 		if (again && type && (type->style & 8)) { message+=2; last_press={}; }
 		else last_press={target,message,now,int32_t(x),int32_t(y)};
@@ -1987,7 +2000,8 @@ uint64_t NativeWindows::retrieve(std::span<const uint64_t> args,bool blocking,
 					const auto code=uint32_t(value.wparam & 255);
 					const bool down=value.message==0x100 || value.message==0x104;
 					const bool repeat=(value.lparam>>30) & 1;
-					record_key(vk_state,code,value.lparam,down);
+					// VK_PROCESSKEY stands for what an input method made of its keys, and is not held.
+					if (code!=0xe5) record_key(vk_state,code,value.lparam,down);
 					if (down && !repeat && (code==0x14 || code==0x90 || code==0x91)) vk_state[code]^=1;
 				}
 			}
@@ -2395,6 +2409,7 @@ uint64_t NativeWindows::set_focus(uint64_t handle)
 	try {
 		focus=handle;
 		if (previous && std::as_const(objects).window(previous)) notify(previous,8,handle,0);
+		if (focus==handle) move_input_context(previous,handle);
 		if (handle && focus==handle && std::as_const(objects).window(handle)) notify(handle,7,previous,0);
 		--focusing;
 		return previous;
@@ -2438,6 +2453,7 @@ bool NativeWindows::destroy(uint64_t handle)
 		if (objects.menu(menu->second)) objects.erase(menu->second);
 		system_menus.erase(menu);
 	}
+	forget_input_context(handle);
 	unthemed_windows.erase(handle);
 	dark_windows.erase(handle);
 	named_windows.erase(handle);
@@ -2576,6 +2592,7 @@ uint64_t NativeWindows::default_message(std::span<const uint64_t> args)
 		// WM_PRINT: the default procedure replays its flags as the erase and client-paint requests.
 		if (args[3] & 0x8) send(args[0],0x14,args[2],0);
 		if (std::as_const(objects).window(args[0]) && (args[3] & 0x4)) send(args[0],0x318,args[2],args[3]);
+		if (std::as_const(objects).window(args[0]) && (args[3] & 0x10)) print_children(args[0],args[2],args[3]);
 		return 0;
 	}
 	if (message==0x318) {
@@ -2651,6 +2668,12 @@ uint64_t NativeWindows::default_message(std::span<const uint64_t> args)
 	if (message==0x21) return 1;
 	if (message==0x11) return 1;
 	if (!message || message==1 || message==2 || message==3 || message==5 || message==0x82 || message==0x18) return 0;
+	if (composition_message(message)) {
+		if (!text_input.fallback) return 0;
+		const auto result=invoke(text_input.fallback,args.first(4));
+		if (result.stop!=NativeStop::returned) throw result;
+		return result.value;
+	}
 	// Messages whose Windows default is "no action, result 0": activation notices, window-position notices,
 	// non-client mouse notices, capture loss, keyboard and timer/command traffic nobody consumed.
 	if (message==0x16 || message==0x1c || message==0x24 || message==0x46 || message==0x47 || message==0x4e ||
@@ -3769,7 +3792,8 @@ bool NativeWindows::dispatch_call(std::string_view name)
 						key_translation->wparam==read(bytes,layout.wparam,layout.pointer) && key_translation->lparam==read(bytes,layout.lparam,layout.pointer) &&
 						key_translation->time==read(bytes,layout.time,4);
 					const auto key=current ? *key_translation : Message{};
-					if (current && (message==0x100 || message==0x104) && key.character) {
+					if (current && message==0x100 && (key.wparam & 0xffff)==0xe5) translate_composition(key);
+					else if (current && (message==0x100 || message==0x104) && key.character) {
 						// Posted character messages are retrieved before input still waiting in the queue.
 						const auto units=key.character>0xffff ? 2U : 1U;
 						const uint32_t kind=message==0x104 ? 0x106U : 0x102U;
@@ -3807,8 +3831,7 @@ bool NativeWindows::dispatch_call(std::string_view name)
 			if (extended && read(bytes,0,4)!=size) throw uint32_t(87);
 			const auto style=uint32_t(read(bytes,extended ? 4 : 0,4));
 			const auto icon=read(bytes,3*P+8+shift,P),cursor=read(bytes,4*P+8+shift,P),menu_name=read(bytes,6*P+8+shift,P);
-			const bool stock_cursor=cursor>=desktop_stock_cursor && cursor<desktop_stock_cursor+desktop_stock_cursor_count;
-			if ((icon && !objects.icon(icon)) || (cursor && !stock_cursor)) throw uint32_t(1402);
+			if ((icon && !objects.icon(icon)) || (cursor && !objects.icon(cursor))) throw uint32_t(1402);
 			const auto class_extra=int32_t(uint32_t(read(bytes,2*P+shift,4))),window_extra=int32_t(uint32_t(read(bytes,2*P+4+shift,4)));
 			if (class_extra<0 || window_extra<0) throw uint32_t(87);
 			if (class_extra>4096 || window_extra>4096) throw uint32_t(120);
@@ -3953,7 +3976,7 @@ bool NativeWindows::dispatch_call(std::string_view name)
 			if (std::as_const(objects).window(args[0])) result=objects.window_visible(args[0]);
 			else if (const auto foreign=foreign_window_traits(args[0])) result=foreign->visible;
 		} else if (name=="ShowWindow") {
-			result=show_window(args[0],uint32_t(args[1]));
+			result=show_window(args[0],uint32_t(args[1])==10 ? environment.show_default() : uint32_t(args[1]));
 		} else if (name=="UpdateWindow") {
 			if (!std::as_const(objects).window(args[0])) throw uint32_t(1400);
 			if (std::as_const(objects).window(args[0])->needs_paint()) send(args[0],0x0f,0,0);

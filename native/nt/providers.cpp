@@ -1,4 +1,6 @@
 #include "providers.h"
+
+#include "absent_imports.h"
 #include "vulkan_inprocess.h"
 #include "graphics/vulkan_inprocess.h"
 #include "desktop_lock.h"
@@ -588,6 +590,13 @@ struct GuestPrelude {
 	std::vector<uint8_t> code;
 };
 
+static std::vector<uint8_t> constant_prelude(uint32_t value)
+{
+	auto code = prelude_code(raven_prelude_string_constant, raven_prelude_string_constant_end);
+	std::memcpy(code.data() + 1, &value, 4);
+	return code;
+}
+
 static const std::vector<GuestPrelude> &string_preludes()
 {
 	// lstrlen: count to the terminator, 0 for a null pointer. lstrcpyn: copy at most n - 1 characters and terminate, returning the
@@ -597,7 +606,7 @@ static const std::vector<GuestPrelude> &string_preludes()
 	// used-default flag is cleared when asked for. lstrcmpW: two ASCII strings ordered as the runtime orders them, by their upper case
 	// letters and then, on a tie, with the lower case letter first. CompareStringEx and CompareStringW: the same order for two ASCII
 	// strings, counted or terminated, the case ignored for the flags the runtime ignores it for (the CLR compares names this way by the
-	// thousand while Paint.NET draws). GetThreadLocale and SetThreadLocale: the runtime's constant answers, US English and success.
+	// thousand while Paint.NET draws). GetThreadLocale: what the thread's block holds.
 	static const std::vector<uint8_t> compare = prelude_code(raven_prelude_string_compare, raven_prelude_string_compare_end);
 	static const std::vector<GuestPrelude> preludes = {
 		{"lstrlenW", prelude_code(raven_prelude_string_lstrlen_w, raven_prelude_string_lstrlen_w_end)},
@@ -610,16 +619,15 @@ static const std::vector<GuestPrelude> &string_preludes()
 		{"CompareStringEx", compare},
 		{"CompareStringW", compare},
 		{"GetThreadLocale", prelude_code(raven_prelude_string_get_thread_locale, raven_prelude_string_get_thread_locale_end)},
-		// The ANSI code page is Windows-1252 and every default language and locale US English, as the served forms answer.
-		{"GetACP", prelude_code(raven_prelude_string_get_a_c_p, raven_prelude_string_get_a_c_p_end)},
-		{"GetUserDefaultLCID", prelude_code(raven_prelude_string_get_thread_locale, raven_prelude_string_get_thread_locale_end)},
-		{"GetSystemDefaultLCID", prelude_code(raven_prelude_string_get_thread_locale, raven_prelude_string_get_thread_locale_end)},
-		{"GetUserDefaultLangID", prelude_code(raven_prelude_string_get_thread_locale, raven_prelude_string_get_thread_locale_end)},
-		{"GetSystemDefaultLangID", prelude_code(raven_prelude_string_get_thread_locale, raven_prelude_string_get_thread_locale_end)},
-		{"GetUserDefaultUILanguage", prelude_code(raven_prelude_string_get_thread_locale, raven_prelude_string_get_thread_locale_end)},
-		{"GetSystemDefaultUILanguage", prelude_code(raven_prelude_string_get_thread_locale, raven_prelude_string_get_thread_locale_end)},
-		{"GetThreadUILanguage", prelude_code(raven_prelude_string_get_thread_locale, raven_prelude_string_get_thread_locale_end)},
-		{"SetThreadLocale", prelude_code(raven_prelude_string_set_thread_locale, raven_prelude_string_set_thread_locale_end)},
+		// The code pages and the user's and the system's language stay as they are while the process runs, once its manifest is read.
+		{"GetACP", constant_prelude(system_ansi_page())},
+		{"GetOEMCP", constant_prelude(system_oem_page())},
+		{"GetUserDefaultLCID", constant_prelude(user_locale().id)},
+		{"GetSystemDefaultLCID", constant_prelude(system_locale().id)},
+		{"GetUserDefaultLangID", constant_prelude(user_locale().id)},
+		{"GetSystemDefaultLangID", constant_prelude(system_locale().id)},
+		{"GetUserDefaultUILanguage", constant_prelude(interface_locale().id)},
+		{"GetSystemDefaultUILanguage", constant_prelude(interface_locale().id)},
 	};
 	return preludes;
 }
@@ -718,9 +726,9 @@ static const std::vector<uint8_t> &window_outer_prelude()
 	return code;
 }
 
-// Locale information, which the runtime answers by type alone: the guest reads it from the table the runtime publishes once (see
-// locale_table), through the served block. A type with flags beyond LOCALE_RETURN_NUMBER and LOCALE_NOUSEROVERRIDE, one without
-// text, a buffer too small or a null buffer goes to the runtime.
+// Locale information of the user's locale, which the guest reads from the table the runtime publishes (see locale_table), through the served
+// block. Another locale, a kind with flags beyond LOCALE_RETURN_NUMBER and LOCALE_NOUSEROVERRIDE or without text, a buffer too small or a
+// null buffer goes to the runtime, and everything once the program changed one of its formats.
 static constexpr size_t locale_pointer = 0x708;
 
 static const std::vector<uint8_t> &locale_prelude()
@@ -1406,29 +1414,16 @@ static const std::vector<uint8_t> &client_to_screen_prelude()
 	return code;
 }
 
-// LocaleNameToLCID for the one locale there is, by its name or none, without flags; any other name goes to the runtime.
+// LocaleNameToLCID for no name, the user's locale, and for US English, without flags; any other name goes to the runtime.
 static const std::vector<uint8_t> &locale_number_prelude()
 {
 	static const std::vector<uint8_t> code = prelude_code(raven_prelude_locale_number, raven_prelude_locale_number_end);
 	return code;
 }
 
-// GetLocaleInfoW answers every type for the one locale there is, its own name and its parent's included, which GetLocaleInfoEx answers
-// for the name it is given: its prelude reads a table of its own (see locale_table).
-static constexpr size_t locale_names_pointer = 0x778;
-
-static const std::vector<uint8_t> &locale_names_prelude()
+static const std::vector<uint8_t> &locale_numbered_prelude()
 {
-	static const std::vector<uint8_t> code = [] {
-		auto bytes = locale_prelude();
-		const uint8_t load[] = {0x4d, 0x8b, 0x9a, uint8_t(locale_pointer), uint8_t(locale_pointer >> 8), 0x00, 0x00};
-		const auto found = std::search(bytes.begin(), bytes.end(), std::begin(load), std::end(load));
-		if (found == bytes.end())
-			throw std::runtime_error("the locale prelude does not load its table");
-		found[3] = uint8_t(locale_names_pointer);
-		found[4] = uint8_t(locale_names_pointer >> 8);
-		return bytes;
-	}();
+	static const std::vector<uint8_t> code = prelude_code(raven_prelude_locale_numbered, raven_prelude_locale_numbered_end);
 	return code;
 }
 
@@ -1504,7 +1499,7 @@ static const std::vector<uint8_t> *block_prelude(std::string_view module, std::s
 		add({"user32.dll"}, {"GetParent"}, window_parent_prelude);
 		add({"user32.dll"}, {"GetAncestor"}, window_ancestor_prelude);
 		add({"kernel32.dll", "kernelbase.dll"}, {"LocaleNameToLCID"}, locale_number_prelude);
-		add({"kernel32.dll", "kernelbase.dll"}, {"GetLocaleInfoW"}, locale_names_prelude);
+		add({"kernel32.dll", "kernelbase.dll"}, {"GetLocaleInfoW"}, locale_numbered_prelude);
 		add({"kernel32.dll", "kernelbase.dll"}, {"ActivateActCtx"}, context_activate_prelude);
 		add({"kernel32.dll", "kernelbase.dll"}, {"DeactivateActCtx"}, context_deactivate_prelude);
 		add({"kernel32.dll", "kernelbase.dll"}, {"LoadResource"}, resource_load_prelude);
@@ -2270,6 +2265,13 @@ static void start_guest_events(NativeProcess &process, ModuleSet &modules, std::
 	}
 }
 
+// Whether a call goes to the Vulkan bridge or to one of the presenter's doors, which take the desktop lock themselves where they reach a
+// window: the presenter's thread asks for it while it holds the presenter's own, so a door that came with it held would wait forever.
+static bool reaches_graphics(std::string_view name)
+{
+	return name.starts_with("vk") || name.starts_with("raven_vulkan_");
+}
+
 NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	const std::string &bootstrap, std::chrono::milliseconds timeout,
 	std::function<std::optional<ModuleBytes>(std::string_view)> source,
@@ -2341,7 +2343,8 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	for (const auto name : {"wcslen", "wcsncmp", "_wcsicmp", "iswspace", "strcpy_s", "NtQueryWnfStateData", "NtUpdateWnfStateData", "RtlSubscribeWnfStateChangeNotification",
 		"RtlUnsubscribeWnfStateChangeNotification", "ApiSetQueryApiSetPresence", "NtAllocateLocallyUniqueId", "NtSetInformationThread", "NtOpenThreadToken", "NtOpenThreadTokenEx", "NtOpenThread", "NtOpenProcess", "NtOpenProcessToken", "NtOpenProcessTokenEx", "NtCompareTokens", "NtQueryInformationProcess", "NtReadVirtualMemory", "NtWriteVirtualMemory", "NtQuerySection", "NtFlushInstructionCache", "RtlAddGrowableFunctionTable", "RtlGrowFunctionTable", "RtlDeleteGrowableFunctionTable",
 		"NtWriteFile", "NtQueryDirectoryFile", "ZwQueryDirectoryFile", "RtlNtStatusToDosError", "NtQueryObject", "NtMapViewOfSection", "NtUnmapViewOfSection",
-		"NtPowerInformation", "ZwPowerInformation",
+		"NtPowerInformation", "ZwPowerInformation", "NtQuerySemaphore", "ZwQuerySemaphore", "NtQueryMutant", "ZwQueryMutant", "NtQueryIoCompletion", "ZwQueryIoCompletion",
+		"NtQueryTimer", "ZwQueryTimer", "NtAdjustGroupsToken",
 		"NtCreateIoCompletion", "NtAllocateReserveObject", "NtSetIoCompletionEx", "NtRemoveIoCompletionEx", "NtCreateWaitCompletionPacket",
 		"NtAssociateWaitCompletionPacket", "NtCancelWaitCompletionPacket",
 		"AlpcGetHeaderSize", "AlpcGetMessageAttribute", "AlpcInitializeMessageAttribute", "NtAlpcCreatePort",
@@ -2554,9 +2557,10 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 			struct Overlay { const char *library, *component, *prefix; };
 			static constexpr Overlay overlays[] = {
 				{"user32.dll", "raven-user32.dll", "raven-user32."}, {"gdi32.dll", "raven-user32.dll", "raven-user32."},
+				{"imm32.dll", "raven-user32.dll", "raven-user32."},
 				{"comdlg32.dll", "raven-shell.dll", "raven-shell."},
 				{"ole32.dll", "raven-shell.dll", "raven-shell."}, {"shell32.dll", "raven-shell.dll", "raven-shell."},
-				{"shlwapi.dll", "raven-shell.dll", "raven-shell."}, {"setupapi.dll", "raven-setupapi.dll", "raven-setupapi."},
+				{"shlwapi.dll", "raven-shell.dll", "raven-shell."}, {"shcore.dll", "raven-shell.dll", "raven-shell."}, {"setupapi.dll", "raven-setupapi.dll", "raven-setupapi."},
 				{"ole32.dll", "raven-storage.dll", "raven-storage."}, {"combase.dll", "raven-shell.dll", "raven-shell."},
 				{"uiautomationcore.dll", "raven-shell.dll", "raven-shell."}, {"runtimeobject.dll", "raven-shell.dll", "raven-shell."},
 				{"api-ms-win-core-winrt-l1-1-0.dll", "raven-shell.dll", "raven-shell."},
@@ -2799,6 +2803,7 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	const size_t commit_limit=requested ? requested*1024*1024 : std::max(host_memory,size_t(512)*1024*1024);
 	NativeMemory memory(process,environment,commit_limit);
 	register_images(memory,modules);
+	place_absent_imports(modules,process,memory);
 	NativeObjectAPI object_api(process,environment,kernel_objects,deadline);
 	NativeHeap heap(process,environment,modules,entry.image);
 	DesktopObjects desktop_objects;
@@ -3141,7 +3146,7 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 			// A call that reaches no window or drawing is answered without the desktop lock, as one beside the turn is: the process's
 			// own state (its environment, modules, resources, memory, objects and heaps) and the runtime's registry, whose handlers reach
 			// the desktop only through the kernel's hooks, which take the lock themselves (see ApiRegistry::set_desktop).
-			const bool graphics_call = api_name.starts_with("vk") || api_name.starts_with("raven_vulkan_"), kernel_call = api_registry.kernel(api_name);
+			const bool graphics_call = reaches_graphics(api_name), kernel_call = api_registry.kernel(api_name);
 			const bool own_first = !graphics_call && !kernel_call && !desktop_api.has(api_name);
 			const bool own_call = own_first && api_registry.has(api_name) && !api_registry.desktop(api_name);
 			std::optional<DesktopScope> desktop_scope;
@@ -3568,15 +3573,13 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	});
 	__atomic_store_n(&served_block[window_table / 8], table_guest, __ATOMIC_RELEASE);
 	// The locale table follows the window table.
-	const auto locales = locale_table();
+	kernel.locale_settings = std::make_shared<LocaleSettings>(hive);
+	const auto locales = locale_table(*kernel.locale_settings);
+	if (locales.size() > 8192)
+		throw std::runtime_error("the locale table does not fit its page");
 	std::memcpy(table + windows_size, locales.data(), locales.size());
 	__atomic_store_n(&served_block[locale_pointer / 8], table_guest + windows_size, __ATOMIC_RELEASE);
-	const auto named_locales = locale_table(true);
-	const size_t named_at = (locales.size() + 7) & ~size_t(7);
-	if (named_at + named_locales.size() > 8192)
-		throw std::runtime_error("the locale tables do not fit their page");
-	std::memcpy(table + windows_size + named_at, named_locales.data(), named_locales.size());
-	__atomic_store_n(&served_block[locale_names_pointer / 8], table_guest + windows_size + named_at, __ATOMIC_RELEASE);
+	kernel.locale_changed = [served_block] { __atomic_store_n(&served_block[locale_pointer / 8], uint64_t(0), __ATOMIC_RELEASE); };
 	// The menu table follows the locale table.
 	windows.set_menu_table(table + windows_size + 8192);
 	__atomic_store_n(&served_block[menu_pointer / 8], table_guest + windows_size + 8192, __ATOMIC_RELEASE);
@@ -4026,7 +4029,7 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 		api_in_progress = found->second.c_str();
 		// A Vulkan call leaves the desktop alone, as in the trap path. The presenter asks for the desktop with its own lock held, so its
 		// doors take that lock first too.
-		const bool graphics_call = found->second.starts_with("vk") || found->second.starts_with("raven_vulkan_"), kernel_call = api_registry.kernel(found->second);
+		const bool graphics_call = reaches_graphics(found->second), kernel_call = api_registry.kernel(found->second);
 		const bool own_call = !desktop_api.has(found->second) && api_registry.has(found->second) && !api_registry.desktop(found->second);
 		std::optional<DesktopScope> desktop_scope;
 		std::optional<WindowCallScope> window_scope;
@@ -4130,16 +4133,19 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	register_wininet_api(api_registry, kernel);
 #endif
 	register_host_api(api_registry, kernel);
+	register_opencl_api(api_registry, kernel);
 	register_network_api(api_registry, kernel);
 	register_endpoint_api(api_registry, kernel);
 	register_route_api(api_registry, kernel);
 	register_winsock_lookup_api(api_registry, kernel);
 	register_winsock_catalog_api(api_registry);
+	register_locale_api(api_registry, kernel);
 	register_locale_format_api(api_registry, kernel);
 	register_resource_list_api(api_registry, kernel);
 	register_kernel_calls_api(api_registry, kernel);
 	register_credential_api(api_registry, kernel);
 	register_pipe_api(api_registry, kernel);
+	register_mailslot_api(api_registry, kernel);
 	register_job_api(api_registry, kernel);
 	register_wave_api(api_registry, kernel);
 	register_mmio_api(api_registry, kernel);
@@ -4154,6 +4160,7 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	register_link_service(api_registry, kernel);
 	register_wma_service(api_registry);
 	register_media_service(api_registry, kernel);
+	register_media_maker_service(api_registry, kernel);
 	register_canvas_service(api_registry, kernel);
 	api_registry.set_kernel(true);
 	register_sync_api(api_registry, kernel);
@@ -4201,14 +4208,16 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	register_performance_api(api_registry, kernel);
 	register_dns_api(api_registry, kernel);
 	register_network_accounts_api(api_registry, kernel);
+	register_directory_service_api(api_registry, kernel);
 	register_logon_api(api_registry, kernel);
 	register_absent_services_api(api_registry);
 	register_device_tree_api(api_registry);
 	register_computer_settings_api(api_registry, kernel);
-	register_image_directory_api(api_registry);
+	register_image_directory_api(api_registry, kernel);
 	register_shlwapi_settings_api(api_registry);
 	register_shlwapi_path_api(api_registry, kernel);
 	register_service_api(api_registry, kernel, hive);
+	register_httpapi(api_registry, kernel, hive);
 	register_shell_api(api_registry, kernel, hive);
 	register_steam_service(api_registry, kernel, hive);
 	NativeProfile profile(process, environment, prefix);
@@ -4470,7 +4479,13 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 				const auto system_names = system_library_names();
 				const bool system = std::find(system_names.begin(), system_names.end(), identity) != system_names.end();
 				if ((!system || (has_launch && program_may_replace(identity))) && !activation_contexts().library_folder(identity)) {
-					if (const auto found = paths.find_library(launch->image_path, from_utf8(identity), true, flags)) {
+					// One of the other width gives way to what the runtime has of that name.
+					const auto found = paths.find_library(launch->image_path, from_utf8(identity), true, flags);
+					if (found && found->other_width && !as_data) {
+						if (auto read = source(identity))
+							bytes.emplace(std::move(*read));
+					}
+					if (!bytes && found) {
 						bool system_copy = false;
 						if (system) {
 							auto dos_path = to_utf8(paths.dos(found->host));
@@ -4485,7 +4500,7 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 						}
 					// A search of the system directory, alone or among the default directories, also finds what the runtime provides as
 					// part of it, DirectWrite and Direct2D among them.
-					} else if ((flags & 0x1f00) && !(flags & 0x1800) && !system) {
+					} else if (!bytes && (flags & 0x1f00) && !(flags & 0x1800) && !system) {
 						throw LoadFailure{126};
 					}
 				}
@@ -4627,7 +4642,7 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 						entry_contexts.emplace(&dependency, context);
 					for (;;) {
 						try {
-							modules.resolve(symbol);
+							modules.require(symbol);
 							break;
 						} catch (const std::runtime_error &error) {
 							const std::string_view message = error.what();
@@ -4662,6 +4677,7 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 				tls.add(*item.module);
 				item.tls = true;
 			}
+			place_absent_imports(modules, process, memory);
 			attached.reserve(attached.size() + staged.size());
 			for (const auto *module : dynamic_order) {
 				const auto found = std::find_if(staged.begin(), staged.end(), [&](const auto &s) { return s.module == module; });

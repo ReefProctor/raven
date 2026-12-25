@@ -140,28 +140,6 @@ std::vector<Adapter> host_adapters(uint32_t family)
 	return adapters;
 }
 
-struct GeoRegion {
-	std::u16string_view two, three, number, name, currency, symbol;
-};
-#define GEO_REGION(two, three, number, name, currency, symbol) GeoRegion{u##two, u##three, u##number, u##name, u##currency, u##symbol},
-constexpr GeoRegion geo_regions[] = {
-#include "geo_regions.inc"
-};
-#undef GEO_REGION
-
-// A region by its two-letter code, in either case, or by its three-digit number, as GetGeoInfoEx names one.
-const GeoRegion *geo_region(std::u16string_view location)
-{
-	for (const auto &region : geo_regions) {
-		if (location == region.number)
-			return &region;
-		if (location.size() == 2 && std::equal(location.begin(), location.end(), region.two.begin(),
-				[](char16_t a, char16_t b) { return (a >= u'a' && a <= u'z' ? char16_t(a - 32) : a) == b; }))
-			return &region;
-	}
-	return nullptr;
-}
-
 }
 
 // The adapter list is built from the host interfaces. The records follow the IP_ADAPTER_ADDRESSES layout of the caller's pointer width.
@@ -408,6 +386,21 @@ void register_host_api(ApiRegistry &registry, KernelContext &context)
 	};
 	registry.add("OpenColorProfileW", 4, [open_profile](ApiCall &call) { open_profile(call, true); });
 	registry.add("OpenColorProfileA", 4, [open_profile](ApiCall &call) { open_profile(call, false); });
+	// The ICC form of a profile, for programs that read no other: those opened here are ICC ones already.
+	registry.add("WcsCreateIccProfile", 2, [&objects](ApiCall &call) {
+		const auto profile = objects.object_as<ColorProfile>(call[0]);
+		if (!profile) {
+			call.fail(6, 0);
+			return;
+		}
+		const auto copy = std::make_shared<ColorProfile>();
+		copy->data = profile->data;
+		const auto made = objects.add_object(copy);
+		if (made.status)
+			call.fail(8, 0);
+		else
+			call.ret(made.value);
+	});
 	registry.add("CloseColorProfile", 1, [&objects](ApiCall &call) {
 		if (!objects.object_as<ColorProfile>(call[0])) {
 			call.fail(6, 0);
@@ -1194,7 +1187,6 @@ void register_host_api(ApiRegistry &registry, KernelContext &context)
 		call.write(call[3], data);
 		call.ret(status_success);
 	};
-	registry.add("CallNtPowerInformation", 5, power_information);
 	registry.add("NtPowerInformation", 5, power_information);
 	// Interrupt time is the monotonic clock in 100 ns ticks, which does not run while the host sleeps.
 	const auto interrupt_time = [](ApiCall &call) {
@@ -1220,80 +1212,6 @@ void register_host_api(ApiRegistry &registry, KernelContext &context)
 		timespec now{};
 		::clock_gettime(CLOCK_BOOTTIME, &now);
 		call.store<uint64_t>(call[0], (uint64_t(now.tv_sec) * 1000000000ULL + uint64_t(now.tv_nsec)) / 100);
-	});
-	// The user's region is United States; the keyboard layout is US English.
-	registry.add("GetUserGeoID", 1, [](ApiCall &call) { call.ret(244); });
-	// The region's two-letter code; the count includes the terminator, and a call without a buffer asks for it.
-	registry.add("GetUserDefaultGeoName", 2, [](ApiCall &call) {
-		constexpr std::u16string_view name = u"US";
-		if (!call[0] || call.i32(1) <= 0) {
-			call.ret(call.i32(1) == 0 ? uint32_t(name.size() + 1) : 0);
-			return;
-		}
-		if (size_t(call.i32(1)) <= name.size()) {
-			call.fail(122, 0);
-			return;
-		}
-		call.put_wide(call[0], name, size_t(call.i32(1)));
-		call.ret(uint32_t(name.size() + 1));
-	});
-	// GetGeoInfoA and W tell the United States' names, in ASCII either way; the count includes the terminator.
-	for (const bool wide : {true, false})
-		registry.add(wide ? "GetGeoInfoW" : "GetGeoInfoA", 5, [wide](ApiCall &call) {
-			if (call.u32(0) != 244) {
-				call.fail(87, 0);
-				return;
-			}
-			std::u16string text;
-			switch (call.u32(1)) {
-			case 4: text = u"US"; break;
-			case 5: text = u"USA"; break;
-			case 8: text = u"United States"; break;
-			case 9: text = u"United States"; break;
-			default:
-				call.fail(87, 0);
-				return;
-			}
-			if (call[2] && call.i32(3) > 0) {
-				if (size_t(call.i32(3)) <= text.size()) {
-					call.fail(122, 0);
-					return;
-				}
-				if (wide)
-					call.put_wide(call[2], text, size_t(call.i32(3)));
-				else
-					call.put_narrow(call[2], std::string(text.begin(), text.end()), size_t(call.i32(3)));
-			}
-			call.ret(text.size() + 1);
-		});
-	// GetGeoInfoEx(location, type, buffer, characters): a region's codes, name and currency; the count includes the terminator, and a
-	// call without a buffer asks for it.
-	registry.add("GetGeoInfoEx", 4, [](ApiCall &call) {
-		const GeoRegion *region = call[0] ? geo_region(call.wide(call[0], 8)) : nullptr;
-		if (!region) {
-			call.fail(87, 0);
-			return;
-		}
-		std::u16string_view text;
-		switch (call.u32(1)) {
-		case 4: case 17: text = region->two; break; // GEO_ISO2, GEO_NAME
-		case 5: text = region->three; break; // GEO_ISO3
-		case 8: text = region->name; break; // GEO_FRIENDLYNAME
-		case 12: text = region->number; break; // GEO_ISO_UN_NUMBER
-		case 15: text = region->currency; break; // GEO_CURRENCYCODE
-		case 16: text = region->symbol; break; // GEO_CURRENCYSYMBOL
-		default:
-			call.fail(1004, 0);
-			return;
-		}
-		if (call[2] && call.i32(3) > 0) {
-			if (size_t(call.i32(3)) <= text.size()) {
-				call.fail(122, 0);
-				return;
-			}
-			call.put_wide(call[2], std::u16string(text), size_t(call.i32(3)));
-		}
-		call.ret(text.size() + 1);
 	});
 	// win32u's NtCreateCompositionInputSink(description, sink): the window manager's input for a composed window, which the Windows App
 	// SDK asks for by name. The description starts with its size; its other fields are not read, as input reaches the window through its
@@ -1525,9 +1443,6 @@ void register_host_api(ApiRegistry &registry, KernelContext &context)
 		call.ret(int64_t(call[0]) == int64_t(call[1]));
 	});
 	registry.add("GetWindowDpiAwarenessContext", 1, [](ApiCall &call) { call.ret(uint64_t(-2)); });
-	registry.add("GetClassWord", 2, [](ApiCall &call) { call.ret(0); });
-	// The cursor is whatever the program set last; none is shown by the host.
-	registry.add("GetCursor", 0, [](ApiCall &call) { call.ret(0); });
 	// The root of a path's volume: the drive letter and a separator.
 	registry.add("GetVolumePathNameW", 3, [](ApiCall &call) {
 		if (!call[0] || !call[1]) {
@@ -1569,7 +1484,7 @@ void register_host_api(ApiRegistry &registry, KernelContext &context)
 	registry.add("WTSGetActiveConsoleSessionId", 0, [](ApiCall &call) { call.ret(native_session_id); });
 	const auto set_dll_directory = [&context](ApiCall &call, bool wide) {
 		std::optional<std::u16string> path;
-		if (call[0]) path = wide ? call.wide(call[0]) : from_ansi(call.narrow(call[0]), context.launch.ansi_code_page);
+		if (call[0]) path = wide ? call.wide(call[0]) : from_ansi(call.narrow(call[0]), system_ansi_page());
 		if (!context.paths.set_dll_directory(std::move(path))) { call.fail(123); return; }
 		call.ret(1);
 	};
@@ -1590,7 +1505,7 @@ void register_host_api(ApiRegistry &registry, KernelContext &context)
 	});
 	registry.add("GetDllDirectoryA", 2, [&context](ApiCall &call) {
 		const auto &folder = context.paths.dll_directory();
-		const std::string text = folder ? to_ansi(*folder, context.launch.ansi_code_page) : std::string();
+		const std::string text = folder ? to_ansi(*folder, system_ansi_page()) : std::string();
 		const size_t capacity = call.u32(0);
 		if (capacity <= text.size()) {
 			call.ret(text.size() + 1);
@@ -1803,93 +1718,6 @@ void register_host_api(ApiRegistry &registry, KernelContext &context)
 		objects.close(call[0]);
 		call.ret(1);
 	});
-	// The same subscription for a callback or a service: a handle the caller gives back, as no power setting changes here.
-	registry.add("PowerSettingRegisterNotification", 4, [&objects](ApiCall &call) {
-		if (!call[0] || !call[2] || !call[3]) {
-			call.ret(87);
-			return;
-		}
-		const auto made = objects.add_object(std::make_shared<DeviceInfoSet>());
-		if (made.status) {
-			call.ret(8);
-			return;
-		}
-		call.store_pointer(call[3], made.value);
-		call.ret(0);
-	});
-	registry.add("PowerSettingUnregisterNotification", 1, [&objects](ApiCall &call) {
-		call.ret(objects.object_as<DeviceInfoSet>(call[0]) && !objects.close(call[0]) ? 0 : 6);
-	});
-	// The sessions a desktop machine has: services apart in session 0, the user at the console in session 1.
-	registry.add("WTSEnumerateSessionsW", 5, [&context](ApiCall &call) {
-		if (call[1] || call.u32(2) != 1 || !call[3] || !call[4]) {
-			call.fail(87, 0);
-			return;
-		}
-		const std::u16string services = u"Services", console = u"Console";
-		const size_t record = call.pointer_width() == 4 ? 12 : 24, width = call.pointer_width();
-		const uint64_t block = context.allocator.allocate(2 * record + (services.size() + console.size() + 2) * 2);
-		if (!block) {
-			call.fail(8, 0);
-			return;
-		}
-		const uint64_t first = block + 2 * record, second = first + (services.size() + 1) * 2;
-		call.put_wide(first, services, services.size() + 1);
-		call.put_wide(second, console, console.size() + 1);
-		call.store<uint32_t>(block, 0);
-		call.store_pointer(block + width, first);
-		call.store<uint32_t>(block + 2 * width, 4);
-		call.store<uint32_t>(block + record, 1);
-		call.store_pointer(block + record + width, second);
-		call.store<uint32_t>(block + record + 2 * width, 0);
-		call.store_pointer(call[3], block);
-		call.store<uint32_t>(call[4], 2);
-		call.ret(1);
-	});
-	registry.add("WTSQuerySessionInformationW", 5, [&context, computer_name](ApiCall &call) {
-		if (!call[3] || !call[4] || call.u32(1) > 1) {
-			call.fail(87, 0);
-			return;
-		}
-		const uint32_t session = call.u32(1);
-		std::u16string text;
-		std::optional<uint32_t> number;
-		switch (call.u32(2)) {
-		case 4: number = session; break;
-		case 5: text = session ? context.paths.user_name() : u""; break;
-		case 6: text = session ? u"Console" : u"Services"; break;
-		case 7: text = session ? computer_name(0).value_or(u"RAVEN") : u""; break;
-		case 8: number = session ? 0U : 4U; break;
-		default: call.fail(1, 0); return;
-		}
-		const size_t size = number ? 4 : (text.size() + 1) * 2;
-		const uint64_t block = context.allocator.allocate(size);
-		if (!block) {
-			call.fail(8, 0);
-			return;
-		}
-		if (number)
-			call.store<uint32_t>(block, *number);
-		else
-			call.put_wide(block, text, text.size() + 1);
-		call.store_pointer(call[3], block);
-		call.store<uint32_t>(call[4], uint32_t(size));
-		call.ret(1);
-	});
-	registry.add("WTSQueryUserToken", 2, [&context, &objects](ApiCall &call) {
-		if (!call[1] || call.u32(0) != 1) {
-			call.fail(call[1] ? 7022 : 87, 0);
-			return;
-		}
-		const auto made = objects.add_object(context.process_token);
-		if (made.status) {
-			call.fail(8, 0);
-			return;
-		}
-		objects.set_access(made.value, 0xf01ff);
-		call.store_pointer(call[1], made.value);
-		call.ret(1);
-	});
 	// There is one user and its hive is always loaded, so a profile is its current user key.
 	registry.add("LoadUserProfileW", 2, [](ApiCall &call) {
 		if (!call[0] || !call[1]) {
@@ -1918,8 +1746,6 @@ void register_host_api(ApiRegistry &registry, KernelContext &context)
 	// Scheduling and desktop hints a single user runtime has no use for.
 	registry.add("IsWindowRedirectedForPrint", 1, [](ApiCall &call) { call.ret(0); });
 	registry.add("RegisterTouchHitTestingWindow", 2, [](ApiCall &call) { call.ret(1); });
-	// PM_DESKTOP (POWER_PLATFORM_ROLE).
-	registry.add("PowerDeterminePlatformRoleEx", 1, [](ApiCall &call) { call.ret(1); });
 	registry.add("SHGetSettings", 2, [](ApiCall &call) {
 		if (call[0])
 			call.store<uint32_t>(call[0], 0);
@@ -1933,10 +1759,6 @@ void register_host_api(ApiRegistry &registry, KernelContext &context)
 	registry.add("GetCurrentInputMessageSource", 1, [](ApiCall &call) {
 		call.store<uint64_t>(call[0], 0);
 		call.ret(1);
-	});
-	registry.add("GetCurrentProcessExplicitAppUserModelID", 1, [](ApiCall &call) {
-		call.store_pointer(call[0], 0);
-		call.ret(0x80004005U);
 	});
 	// The newer interface calls name an interface by a LUID or a GUID, which no interface here has: the rows of MIB_IF_ROW2 carry a GUID
 	// of their own that nothing else refers to, so they are left to the older MIB_IFROW calls, which go by the index.
@@ -2233,10 +2055,6 @@ void register_host_api(ApiRegistry &registry, KernelContext &context)
 	registry.add("SetProcessPriorityBoost", 2, [](ApiCall &call) { call.ret(1); });
 	registry.add("SetUserObjectInformationW", 4, [](ApiCall &call) { call.ret(1); });
 	registry.add("IsWinEventHookInstalled", 1, [](ApiCall &call) { call.ret(0); });
-	registry.add("WTSFreeMemory", 1, [&context](ApiCall &call) {
-		if (call[0])
-			context.allocator.release(call[0]);
-	});
 	// No input method editor is installed.
 	registry.add("ImmGetIMEFileNameW", 3, [](ApiCall &call) { call.ret(0); });
 	registry.add("ImmGetIMEFileNameA", 3, [](ApiCall &call) { call.ret(0); });
@@ -2318,7 +2136,7 @@ void register_host_api(ApiRegistry &registry, KernelContext &context)
 			{context.paths.user_name(), from_utf8(netbios), user_sid(), 1}};
 	};
 	// Both lookups fill a SID or name and the domain the same way: sizes first, then the text when the buffers hold it.
-	const auto answer = [](ApiCall &call, const Account &account, bool by_name) {
+	const auto answer = [](ApiCall &call, const Account &account, bool by_name, bool wide) {
 		const size_t first = by_name ? account.sid.size() : account.name.size() + 1;
 		if (!call[3] || !call[5]) {
 			call.fail(87, 0);
@@ -2331,48 +2149,56 @@ void register_host_api(ApiRegistry &registry, KernelContext &context)
 			call.fail(122, 0);
 			return;
 		}
+		const auto put = [&](uint64_t address, const std::u16string &text) {
+			if (wide)
+				call.put_wide(address, text, text.size() + 1);
+			else
+				call.put_narrow(address, to_ansi(text, system_ansi_page()), text.size() + 1);
+		};
 		if (by_name)
 			call.write(call[2], account.sid);
 		else {
-			call.put_wide(call[2], account.name, account.name.size() + 1);
+			put(call[2], account.name);
 			call.store<uint32_t>(call[3], uint32_t(account.name.size()));
 		}
-		call.put_wide(call[4], account.domain, account.domain.size() + 1);
+		put(call[4], account.domain);
 		call.store<uint32_t>(call[6], account.use);
 		call.store<uint32_t>(call[5], uint32_t(account.domain.size()));
 		call.ret(1);
 	};
-	registry.add("LookupAccountNameW", 7, [accounts, answer](ApiCall &call) {
-		auto name = call[1] ? call.wide(call[1], 256) : std::u16string();
-		const auto slash = name.find(u'\\');
-		if (slash != name.npos)
-			name = name.substr(slash + 1);
-		const auto known = accounts();
-		// No name at all is the user's own account.
-		const auto found = std::find_if(known.begin(), known.end(), [&](const Account &account) {
-			return name.empty() ? account.use == 1 : equal_fold(account.name, name);
+	for (const bool wide : {true, false}) {
+		registry.add(wide ? "LookupAccountNameW" : "LookupAccountNameA", 7, [accounts, answer, wide](ApiCall &call) {
+			auto name = !call[1] ? std::u16string() : wide ? call.wide(call[1], 256) : from_ansi(call.narrow(call[1], 256), system_ansi_page());
+			const auto slash = name.find(u'\\');
+			if (slash != name.npos)
+				name = name.substr(slash + 1);
+			const auto known = accounts();
+			// No name at all is the user's own account.
+			const auto found = std::find_if(known.begin(), known.end(), [&](const Account &account) {
+				return name.empty() ? account.use == 1 : equal_fold(account.name, name);
+			});
+			if (found == known.end()) {
+				call.fail(1332, 0);
+				return;
+			}
+			answer(call, *found, true, wide);
 		});
-		if (found == known.end()) {
-			call.fail(1332, 0);
-			return;
-		}
-		answer(call, *found, true);
-	});
-	registry.add("LookupAccountSidW", 7, [accounts, answer](ApiCall &call) {
-		if (!call[1]) {
-			call.fail(87, 0);
-			return;
-		}
-		const auto header = call.read(call[1], 2);
-		const auto sid = call.read(call[1], 8 + size_t(header[1]) * 4);
-		const auto known = accounts();
-		const auto found = std::find_if(known.begin(), known.end(), [&](const Account &account) { return account.sid == sid; });
-		if (found == known.end()) {
-			call.fail(1332, 0);
-			return;
-		}
-		answer(call, *found, false);
-	});
+		registry.add(wide ? "LookupAccountSidW" : "LookupAccountSidA", 7, [accounts, answer, wide](ApiCall &call) {
+			if (!call[1]) {
+				call.fail(87, 0);
+				return;
+			}
+			const auto header = call.read(call[1], 2);
+			const auto sid = call.read(call[1], 8 + size_t(header[1]) * 4);
+			const auto known = accounts();
+			const auto found = std::find_if(known.begin(), known.end(), [&](const Account &account) { return account.sid == sid; });
+			if (found == known.end()) {
+				call.fail(1332, 0);
+				return;
+			}
+			answer(call, *found, false, wide);
+		});
+	}
 	// The local security authority: a policy handle for the lookups, which translate account names to SIDs from the same accounts.
 	registry.add("LsaOpenPolicy", 4, [](ApiCall &call) {
 		if (!call[3]) {
@@ -2575,10 +2401,6 @@ void register_host_api(ApiRegistry &registry, KernelContext &context)
 		call.ret(mapped == count ? 0 : mapped ? 0x107 : 0xc0000073U);
 	});
 	// Session change messages are never sent: the registration succeeds and nothing arrives.
-	registry.add("WTSRegisterSessionNotification", 2, [](ApiCall &call) { call.ret(1); });
-	registry.add("WTSUnRegisterSessionNotification", 1, [](ApiCall &call) { call.ret(1); });
-	registry.add("WTSRegisterSessionNotificationEx", 3, [](ApiCall &call) { call.ret(1); });
-	registry.add("WTSUnRegisterSessionNotificationEx", 2, [](ApiCall &call) { call.ret(1); });
 	// No pointer devices other than the mouse are present.
 	registry.add("RegisterPointerDeviceNotifications", 2, [](ApiCall &call) { call.ret(1); });
 	registry.add("GetPointerDevices", 2, [](ApiCall &call) {

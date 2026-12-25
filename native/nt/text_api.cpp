@@ -1,5 +1,4 @@
 #include "kernel_context.h"
-#include "locale_format.h"
 #include "nls.h"
 #include "text.h"
 #include "pe/resources.h"
@@ -16,115 +15,6 @@
 namespace raven {
 
 namespace {
-
-constexpr uint32_t locale_return_number = 0x20000000;
-
-// Locale names and their identifiers, as the public locale identifier reference lists them: the languages programs ship translations
-// for, and the neutral names of the most common. Formats and texts stay US English whatever locale a program names.
-constexpr std::pair<std::u16string_view, uint32_t> known_locales[]{{u"ar", 0x01}, {u"de", 0x07}, {u"en", 0x09}, {u"es", 0x0a}, {u"fr", 0x0c},
-	{u"it", 0x10}, {u"ja", 0x11}, {u"ko", 0x12}, {u"nl", 0x13}, {u"pl", 0x15}, {u"pt", 0x16}, {u"ru", 0x19}, {u"sv", 0x1d}, {u"tr", 0x1f},
-	{u"zh-Hans", 0x04}, {u"zh-Hant", 0x7c04}, {u"ar-SA", 0x401}, {u"bg-BG", 0x402}, {u"ca-ES", 0x403}, {u"zh-TW", 0x404}, {u"cs-CZ", 0x405},
-	{u"da-DK", 0x406}, {u"de-DE", 0x407}, {u"el-GR", 0x408}, {u"en-US", 0x409}, {u"fi-FI", 0x40b}, {u"fr-FR", 0x40c}, {u"he-IL", 0x40d},
-	{u"hu-HU", 0x40e}, {u"is-IS", 0x40f}, {u"it-IT", 0x410}, {u"ja-JP", 0x411}, {u"ko-KR", 0x412}, {u"nl-NL", 0x413}, {u"nb-NO", 0x414},
-	{u"pl-PL", 0x415}, {u"pt-BR", 0x416}, {u"ro-RO", 0x418}, {u"ru-RU", 0x419}, {u"hr-HR", 0x41a}, {u"sk-SK", 0x41b}, {u"sq-AL", 0x41c},
-	{u"sv-SE", 0x41d}, {u"th-TH", 0x41e}, {u"tr-TR", 0x41f}, {u"ur-PK", 0x420}, {u"id-ID", 0x421}, {u"uk-UA", 0x422}, {u"be-BY", 0x423},
-	{u"sl-SI", 0x424}, {u"et-EE", 0x425}, {u"lv-LV", 0x426}, {u"lt-LT", 0x427}, {u"fa-IR", 0x429}, {u"vi-VN", 0x42a}, {u"hy-AM", 0x42b},
-	{u"eu-ES", 0x42d}, {u"mk-MK", 0x42f}, {u"af-ZA", 0x436}, {u"ka-GE", 0x437}, {u"hi-IN", 0x439}, {u"ms-MY", 0x43e}, {u"kk-KZ", 0x43f},
-	{u"sw-KE", 0x441}, {u"bn-IN", 0x445}, {u"pa-IN", 0x446}, {u"gu-IN", 0x447}, {u"ta-IN", 0x449}, {u"te-IN", 0x44a}, {u"kn-IN", 0x44b},
-	{u"ml-IN", 0x44c}, {u"mr-IN", 0x44e}, {u"gl-ES", 0x456}, {u"rm-CH", 0x417}, {u"az-Latn-AZ", 0x42c}, {u"hsb-DE", 0x42e},
-	{u"tn-ZA", 0x432}, {u"xh-ZA", 0x434}, {u"zu-ZA", 0x435}, {u"fo-FO", 0x438}, {u"mt-MT", 0x43a}, {u"se-NO", 0x43b}, {u"ky-KG", 0x440},
-	{u"tk-TM", 0x442}, {u"uz-Latn-UZ", 0x443}, {u"tt-RU", 0x444}, {u"or-IN", 0x448}, {u"as-IN", 0x44d}, {u"sa-IN", 0x44f},
-	{u"mn-MN", 0x450}, {u"bo-CN", 0x451}, {u"cy-GB", 0x452}, {u"km-KH", 0x453}, {u"lo-LA", 0x454}, {u"my-MM", 0x455}, {u"kok-IN", 0x457},
-	{u"sd-Deva-IN", 0x459}, {u"syr-SY", 0x45a}, {u"si-LK", 0x45b}, {u"am-ET", 0x45e}, {u"ne-NP", 0x461}, {u"fy-NL", 0x462},
-	{u"ps-AF", 0x463}, {u"dv-MV", 0x465}, {u"yo-NG", 0x46a}, {u"ba-RU", 0x46d}, {u"lb-LU", 0x46e}, {u"kl-GL", 0x46f}, {u"ig-NG", 0x470},
-	{u"ii-CN", 0x478}, {u"br-FR", 0x47e}, {u"ug-CN", 0x480}, {u"mi-NZ", 0x481}, {u"oc-FR", 0x482}, {u"co-FR", 0x483}, {u"sah-RU", 0x485},
-	{u"rw-RW", 0x487}, {u"wo-SN", 0x488}, {u"prs-AF", 0x48c}, {u"ku-Arab-IQ", 0x492}, {u"ar-IQ", 0x801}, {u"zh-CN", 0x804},
-	{u"bn-BD", 0x845}, {u"pa-Arab-PK", 0x846}, {u"sd-Arab-PK", 0x859}, {u"ar-EG", 0xc01}, {u"ar-LY", 0x1001}, {u"zh-SG", 0x1004},
-	{u"ar-DZ", 0x1401}, {u"zh-MO", 0x1404}, {u"ar-MA", 0x1801}, {u"ar-TN", 0x1c01}, {u"ar-OM", 0x2001}, {u"ar-YE", 0x2401},
-	{u"ar-SY", 0x2801}, {u"ar-JO", 0x2c01}, {u"ar-LB", 0x3001}, {u"ar-KW", 0x3401}, {u"ar-AE", 0x3801}, {u"ar-BH", 0x3c01},
-	{u"ar-QA", 0x4001}, {u"de-CH", 0x807}, {u"en-GB", 0x809}, {u"es-MX", 0x80a},
-	{u"fr-BE", 0x80c}, {u"it-CH", 0x810}, {u"nl-BE", 0x813}, {u"nn-NO", 0x814}, {u"pt-PT", 0x816}, {u"zh-HK", 0xc04}, {u"de-AT", 0xc07},
-	{u"en-AU", 0xc09}, {u"es-ES", 0xc0a}, {u"fr-CA", 0xc0c}, {u"en-CA", 0x1009}, {u"fr-CH", 0x100c}, {u"en-IE", 0x1809}, {u"sr-Latn-RS", 0x241a},
-	{u"sr-Cyrl-RS", 0x281a}, {u"en-IN", 0x4009}, {u"es-US", 0x540a}};
-// Every other locale identifier Windows defines, with the name it gives it; the list above wins where both name one.
-#include "locale_identifiers.inc"
-
-// The identifier of a locale name, or of the name of an identifier, in the list above first and then in the generated one.
-std::optional<uint32_t> identifier_of(std::u16string_view name)
-{
-	for (const auto &list : {std::span<const std::pair<std::u16string_view, uint32_t>>(known_locales), std::span<const std::pair<std::u16string_view, uint32_t>>(generated_locales)})
-		for (const auto &[known, locale] : list)
-			if (!compare_fold(name, known))
-				return locale;
-	return std::nullopt;
-}
-
-std::optional<std::u16string_view> name_of(uint32_t locale)
-{
-	for (const auto &list : {std::span<const std::pair<std::u16string_view, uint32_t>>(known_locales), std::span<const std::pair<std::u16string_view, uint32_t>>(generated_locales)})
-		for (const auto &[known, identifier] : list)
-			if (identifier == locale)
-				return known;
-	return std::nullopt;
-}
-
-const std::map<uint32_t, std::u16string> &locale_strings()
-{
-	static const std::map<uint32_t, std::u16string> table = [] {
-		std::map<uint32_t, std::u16string> t{
-			{0x1, u"0409"}, {0x2, u"English (United States)"}, {0x3, u"English (United States)"}, {0x4, u"English"}, {0x5, u"United States"},
-			{0x6, u"United States"}, {0x7, u"English"}, {0x8, u"USA"}, {0x9, u"0409"}, {0xa, u"1"}, {0xb, u"437"},
-			{0xc, u","}, {0xd, u"0"}, {0xe, u"."}, {0xf, u","}, {0x10, u"3;0"}, {0x11, u"2"}, {0x12, u"1"}, {0x13, u"0123456789"},
-			{0x14, u"$"}, {0x15, u"USD"}, {0x16, u"."}, {0x17, u","}, {0x18, u"3;0"}, {0x19, u"2"}, {0x1a, u"2"},
-			{0x1b, u"0"}, {0x1c, u"0"}, {0x1d, u"/"}, {0x1e, u":"}, {0x1f, u"M/d/yyyy"}, {0x20, u"dddd, MMMM d, yyyy"},
-			{0x21, u"0"}, {0x22, u"0"}, {0x23, u"0"}, {0x24, u"1"}, {0x25, u"0"}, {0x26, u"0"}, {0x27, u"0"}, {0x28, u"AM"},
-			{0x29, u"PM"}, {0x1001, u"English"}, {0x1002, u"United States"}, {0x1003, u"h:mm:ss tt"}, {0x1004, u"1252"},
-			{0x1005, u"0"}, {0x1006, u"MMMM yyyy"}, {0x1007, u"US Dollar"}, {0x1008, u"US Dollar"}, {0x1009, u"1"}, {0x100b, u"0"}, {0x100c, u"6"},
-			{0x100d, u"0"}, {0x100a, u"1"}, {0x1010, u"1"}, {0x1011, u"10000"}, {0x1012, u"037"}, {0x1014, u"1"}, {0x59, u"en"}, {0x5a, u"US"}, {0x5b, u"ENU"}, {0x5c, u"en-US"}, {0x5d, u"USA"}, {0x60, u"Mo"}, {0x61, u"Tu"}, {0x62, u"We"}, {0x63, u"Th"}, {0x64, u"Fr"}, {0x65, u"Sa"}, {0x66, u"Su"},
-			{0x6e, u"."}, {0x74, u"0"}, {0x75, u"0"}, {0x1000, u"0409"}, {0x4a, u"+"}, {0x4b, u"-"}, {0x50, u""}, {0x51, u"-"},
-			{0x52, u"3"}, {0x53, u"0"}, {0x54, u"1"}, {0x55, u"0"}, {0x56, u"1"}, {0x57, u"0"},
-		};
-		static constexpr const char16_t *days[] = {u"Monday", u"Tuesday", u"Wednesday", u"Thursday", u"Friday", u"Saturday", u"Sunday"};
-		static constexpr const char16_t *months[] = {u"January", u"February", u"March", u"April", u"May", u"June", u"July", u"August",
-			u"September", u"October", u"November", u"December"};
-		for (uint32_t index = 0; index < 7; ++index) {
-			t[0x2a + index] = days[index];
-			t[0x31 + index] = std::u16string(days[index]).substr(0, 3);
-		}
-		for (uint32_t index = 0; index < 12; ++index) {
-			t[0x38 + index] = months[index];
-			t[0x44 + index] = std::u16string(months[index]).substr(0, 3);
-		}
-		// The fields Windows Vista and later added, which the .NET runtime reads for its cultures: not-a-number and the infinities, the
-		// scripts, the parent culture, reading order, percent signs, the month-day and short time patterns, the OpenType tag and the sort.
-		for (const auto &[type, text] : std::initializer_list<std::pair<uint32_t, const char16_t *>>{{0x69, u"NaN"}, {0x6a, u"\u221e"},
-			{0x6b, u"-\u221e"}, {0x6c, u"Latn;"}, {0x6d, u"en"}, {0x70, u"0"}, {0x71, u"0"}, {0x76, u"%"}, {0x77, u"\u2030"},
-			{0x78, u"MMMM d"}, {0x79, u"h:mm tt"}, {0x7a, u"ENG "}, {0x7b, u"en-US"}})
-			t.emplace(type, text);
-		return t;
-	}();
-	return table;
-}
-
-std::optional<std::u16string> locale_text(uint32_t type)
-{
-	type &= ~locale_return_number & ~0x80000000U;
-	const auto found = locale_strings().find(type);
-	if (found == locale_strings().end())
-		return std::nullopt;
-	return found->second;
-}
-
-uint32_t as_number(const std::u16string &text)
-{
-	uint32_t value = 0;
-	for (const auto character : text)
-		if (character >= u'0' && character <= u'9')
-			value = value * 10 + (character - u'0');
-		else if (character == u';')
-			break;
-	return value;
-}
 
 // Reads a counted or zero-terminated UTF-16 argument; a count of -1 means "until the terminator", however far that is.
 std::u16string counted_wide(ApiCall &call, uint64_t address, int32_t count)
@@ -315,67 +205,6 @@ static std::vector<uint8_t> sort_key(std::u16string_view text, uint32_t flags)
 }
 
 // Windows date and time pictures: d dd ddd dddd M MM MMM MMMM y yy yyyy and quoted literals; h hh H HH m mm s ss t tt.
-std::u16string picture(std::u16string_view format, const uint16_t *time, bool date)
-{
-	static const std::u16string_view days[] = {u"Sunday", u"Monday", u"Tuesday", u"Wednesday", u"Thursday", u"Friday", u"Saturday"};
-	static const std::u16string_view months[] = {u"January", u"February", u"March", u"April", u"May", u"June", u"July", u"August", u"September",
-		u"October", u"November", u"December"};
-	std::u16string result;
-	const auto two = [](unsigned value) { return std::u16string{char16_t(u'0' + value / 10 % 10), char16_t(u'0' + value % 10)}; };
-	for (size_t at = 0; at < format.size();) {
-		const char16_t letter = format[at];
-		size_t run = 1;
-		while (at + run < format.size() && format[at + run] == letter)
-			++run;
-		if (letter == u'\'') {
-			size_t end = at + 1;
-			while (end < format.size()) {
-				if (format[end] == u'\'' && end + 1 < format.size() && format[end + 1] == u'\'')
-					end += 2;
-				else if (format[end] == u'\'')
-					break;
-				else
-					result.push_back(format[end++]);
-			}
-			at = end + 1;
-			continue;
-		}
-		if (date && letter == u'd') {
-			if (run >= 4) result += days[time[2] % 7];
-			else if (run == 3) result += days[time[2] % 7].substr(0, 3);
-			else if (run == 2) result += two(time[3]);
-			else result += widen_ascii(std::to_string(time[3]));
-		} else if (date && letter == u'M') {
-			if (run >= 4) result += months[(time[1] + 11) % 12];
-			else if (run == 3) result += months[(time[1] + 11) % 12].substr(0, 3);
-			else if (run == 2) result += two(time[1]);
-			else result += widen_ascii(std::to_string(time[1]));
-		} else if (date && letter == u'y') {
-			if (run >= 3) result += widen_ascii(std::to_string(time[0]));
-			else if (run == 2) result += two(time[0] % 100);
-			else result += widen_ascii(std::to_string(time[0] % 100));
-		} else if (!date && (letter == u'h' || letter == u'H')) {
-			unsigned hour = time[4];
-			if (letter == u'h') {
-				hour %= 12;
-				if (!hour) hour = 12;
-			}
-			result += run >= 2 ? two(hour) : widen_ascii(std::to_string(hour));
-		} else if (!date && letter == u'm') {
-			result += run >= 2 ? two(time[5]) : widen_ascii(std::to_string(time[5]));
-		} else if (!date && letter == u's') {
-			result += run >= 2 ? two(time[6]) : widen_ascii(std::to_string(time[6]));
-		} else if (!date && letter == u't') {
-			const std::u16string marker = time[4] < 12 ? u"AM" : u"PM";
-			result += run >= 2 ? marker : marker.substr(0, 1);
-		} else {
-			result.append(run, letter);
-		}
-		at += run;
-	}
-	return result;
-}
-
 std::optional<std::u16string> system_message(uint32_t id)
 {
 	// Standard English wording of the system message table; every entry ends with the CR LF Windows appends.
@@ -498,8 +327,8 @@ std::u16string insert_arguments(std::u16string_view text, const std::function<st
 }
 
 // The text of message `id` in a module's message table, the RT_MESSAGETABLE resource named 1: blocks of consecutive identifiers, each
-// pointing at entries that carry their length and whether they are UTF-16. The language asked for goes first, then its neutral form,
-// its other regions, the unmarked table and English; only then does any other serve.
+// pointing at entries that carry their length and whether they are UTF-16. The language asked for, or without one those of the thread's
+// interface, goes first, then the unmarked table and English; only then does any other serve.
 std::optional<std::u16string> module_message(KernelContext &context, uint64_t base, uint32_t id, uint32_t language)
 {
 	const PEModule *image = !base || base == context.entry.loaded.base() ? &context.entry : nullptr;
@@ -513,26 +342,11 @@ std::optional<std::u16string> module_message(KernelContext &context, uint64_t ba
 		return std::nullopt;
 	const auto resources = read_resources(directory, context.process.read_memory(image->loaded.base() + directory.address, directory.size),
 		image->image.image_size);
-	const uint32_t wanted = language ? language : 0x409;
-	const auto rank = [&](uint32_t candidate) {
-		if (candidate == wanted)
-			return 0;
-		if (candidate == (wanted & 0x3ff))
-			return 1;
-		if ((candidate & 0x3ff) == (wanted & 0x3ff))
-			return 2;
-		if (!candidate)
-			return 3;
-		if (candidate == 0x409)
-			return 4;
-		if (candidate == 9)
-			return 5;
-		return (candidate & 0x3ff) == 9 ? 6 : 7;
-	};
+	const auto wanted = language ? std::vector{language} : interface_order(context.environment.thread_id(), context.environment.thread_locale());
 	const PEResource *table = nullptr;
 	for (const auto &resource : resources)
 		if (resource.type == ResourceKey(uint32_t(11)) && resource.name == ResourceKey(uint32_t(1)) &&
-			(!table || rank(resource.language) < rank(table->language)))
+			(!table || language_rank(resource.language, wanted) < language_rank(table->language, wanted)))
 			table = &resource;
 	if (!table || table->size < 4)
 		return std::nullopt;
@@ -760,37 +574,11 @@ std::optional<std::u16string> idn_to_unicode(const std::u16string &name)
 
 }
 
-std::vector<uint8_t> locale_table(bool names)
-{
-	std::vector<uint8_t> table(locale_table_entries * 8, 0xff);
-	std::u16string pool;
-	for (uint32_t index = 0; index < locale_table_entries; ++index) {
-		// The locale's own name and its parent's depend on the name GetLocaleInfoEx is given, which its prelude does not read: the runtime
-		// answers them. GetLocaleInfoW answers them for the one locale whatever its number, so its table holds them.
-		if (!names && (index == 0x5c || index == 0x6d))
-			continue;
-		const auto text = locale_text(index < 0x80 ? index : 0x1000 + index - 0x80);
-		if (!text)
-			continue;
-		const uint16_t offset = uint16_t(pool.size()), length = uint16_t(text->size());
-		const uint32_t number = as_number(*text);
-		std::memcpy(table.data() + index * 8, &offset, 2);
-		std::memcpy(table.data() + index * 8 + 2, &length, 2);
-		std::memcpy(table.data() + index * 8 + 4, &number, 4);
-		pool += *text;
-		pool += u'\0';
-	}
-	const size_t start = table.size();
-	table.resize(start + pool.size() * 2);
-	std::memcpy(table.data() + start, pool.data(), pool.size() * 2);
-	return table;
-}
-
 void register_text_api(ApiRegistry &registry, KernelContext &context)
 {
 	auto &memory = context.memory;
 	const auto ansi_page = [&](uint32_t code_page) {
-		return code_page == 0 || code_page == 3 ? context.launch.ansi_code_page : code_page == 1 ? 437 : code_page;
+		return code_page == 0 || code_page == 3 ? system_ansi_page() : code_page == 1 ? system_oem_page() : code_page;
 	};
 
 	registry.add("lstrlenW", 1, [](ApiCall &call) { call.ret(call[0] ? call.wide(call[0], 1 << 24).size() : 0); });
@@ -835,10 +623,10 @@ void register_text_api(ApiRegistry &registry, KernelContext &context)
 	registry.add("lstrcmpW", 2, [ordered](ApiCall &call) { ordered(call, [&] { return collate(call.wide(call[0]), call.wide(call[1]), 0); }); });
 	registry.add("lstrcmpiW", 2, [ordered](ApiCall &call) { ordered(call, [&] { return collate(call.wide(call[0]), call.wide(call[1]), 1); }); });
 	registry.add("lstrcmpiA", 2, [ordered](ApiCall &call) {
-		ordered(call, [&] { return collate(widen_ascii(call.narrow(call[0])), widen_ascii(call.narrow(call[1])), 1); });
+		ordered(call, [&] { return collate(decode_ansi(call.narrow(call[0]), system_ansi_page()), decode_ansi(call.narrow(call[1]), system_ansi_page()), 1); });
 	});
 	registry.add("lstrcmpA", 2, [ordered](ApiCall &call) {
-		ordered(call, [&] { return collate(widen_ascii(call.narrow(call[0])), widen_ascii(call.narrow(call[1])), 0); });
+		ordered(call, [&] { return collate(decode_ansi(call.narrow(call[0]), system_ansi_page()), decode_ansi(call.narrow(call[1]), system_ansi_page()), 0); });
 	});
 
 	registry.add("WideCharToMultiByte", 8, [&, ansi_page](ApiCall &call) {
@@ -917,6 +705,11 @@ void register_text_api(ApiRegistry &registry, KernelContext &context)
 
 	registry.add("CompareStringW", 6, [](ApiCall &call) {
 		const auto left = counted_wide(call, call[2], call.i32(3)), right = counted_wide(call, call[4], call.i32(5));
+		call.ret(uint32_t(collate(left, right, call.u32(1)) + 2));
+	});
+	registry.add("CompareStringA", 6, [](ApiCall &call) {
+		const auto left = decode_ansi(counted_narrow(call, call[2], call.i32(3)), system_ansi_page());
+		const auto right = decode_ansi(counted_narrow(call, call[4], call.i32(5)), system_ansi_page());
 		call.ret(uint32_t(collate(left, right, call.u32(1)) + 2));
 	});
 	registry.add("CompareStringEx", 9, [](ApiCall &call) {
@@ -1210,17 +1003,9 @@ void register_text_api(ApiRegistry &registry, KernelContext &context)
 		call.ret(1);
 	});
 
-	struct CodePage { uint32_t id, maximum; const char *name; };
-	static constexpr CodePage code_pages[] = {
-		{437, 1, "OEM United States"}, {850, 1, "OEM Multilingual Latin 1"}, {1250, 1, "Central European (Windows)"}, {1251, 1, "Cyrillic (Windows)"},
-		{1252, 1, "Western European (Windows)"}, {1253, 1, "Greek (Windows)"}, {1254, 1, "Turkish (Windows)"}, {1255, 1, "Hebrew (Windows)"},
-		{1256, 1, "Arabic (Windows)"}, {1257, 1, "Baltic (Windows)"}, {1258, 1, "Vietnamese (Windows)"},
-		{932, 2, "Japanese (Shift-JIS)"}, {936, 2, "Chinese Simplified (GBK)"}, {949, 2, "Korean"}, {950, 2, "Chinese Traditional (Big5)"},
-		{28591, 1, "Western European (ISO)"}, {20127, 1, "US-ASCII"}, {65001, 4, "Unicode (UTF-8)"}
-	};
 	// CPINFO and CPINFOEX share their start: the longest character, the default character, then the lead byte ranges. CPINFOEX
 	// goes on with the default Unicode character.
-	const auto describe = [](const CodePage &page, std::vector<uint8_t> &bytes) {
+	const auto describe = [](const NativeCodePage &page, std::vector<uint8_t> &bytes) {
 		std::memcpy(bytes.data(), &page.maximum, 4);
 		bytes[4] = '?';
 		if (const auto *dbcs = native_double_byte_page(page.id)) {
@@ -1233,10 +1018,10 @@ void register_text_api(ApiRegistry &registry, KernelContext &context)
 			std::memcpy(bytes.data() + 18, &wide, 2);
 		}
 	};
-	const auto code_page = [](uint32_t page) -> const CodePage * {
-		if (page == 0 || page == 3) page = 1252;
-		if (page == 1) page = 437;
-		for (const auto &entry : code_pages)
+	const auto code_page = [](uint32_t page) -> const NativeCodePage * {
+		if (page == 0 || page == 3) page = system_ansi_page();
+		if (page == 1) page = system_oem_page();
+		for (const auto &entry : native_code_pages())
 			if (entry.id == page) return &entry;
 		return nullptr;
 	};
@@ -1262,272 +1047,19 @@ void register_text_api(ApiRegistry &registry, KernelContext &context)
 			std::vector<uint8_t> bytes(24 + 260 * width);
 			describe(*page, bytes);
 			std::memcpy(bytes.data() + 20, &page->id, 4);
-			for (size_t index = 0; page->name[index]; ++index)
-				bytes[24 + index * width] = uint8_t(page->name[index]);
+			const auto name = std::to_string(page->id) + "  (" + page->name + ")";
+			for (size_t index = 0; index < name.size(); ++index)
+				bytes[24 + index * width] = uint8_t(name[index]);
 			call.write(call[2], bytes);
 			call.ret(1);
 		});
 	}
 	registry.add("IsValidCodePage", 1, [](ApiCall &call) {
 		const uint32_t page = call.u32(0);
-		call.ret(page == 437 || page == 850 || page == 1252 || page == 28591 || page == 20127 || page == 65001 || page == 1200 || page == 1201 ||
-			native_single_byte_page(page) != nullptr || native_double_byte_page(page) != nullptr);
+		const auto &pages = native_code_pages();
+		call.ret(page == 1200 || page == 1201 || std::any_of(pages.begin(), pages.end(), [page](const auto &known) { return known.id == page; }));
 	});
-	registry.add("GetOEMCP", 0, [](ApiCall &call) { call.ret(437); });
-
-	registry.add("GetUserDefaultLCID", 0, [](ApiCall &call) { call.ret(0x409); });
-	registry.add("GetSystemDefaultLCID", 0, [](ApiCall &call) { call.ret(0x409); });
-	registry.add("GetUserDefaultLangID", 0, [](ApiCall &call) { call.ret(0x409); });
-	registry.add("GetSystemDefaultLangID", 0, [](ApiCall &call) { call.ret(0x409); });
-	registry.add("GetUserDefaultUILanguage", 0, [](ApiCall &call) { call.ret(0x409); });
-	registry.add("GetSystemDefaultUILanguage", 0, [](ApiCall &call) { call.ret(0x409); });
-	registry.add("GetThreadUILanguage", 0, [](ApiCall &call) { call.ret(0x409); });
-	registry.add("GetThreadLocale", 0, [](ApiCall &call) { call.ret(0x409); });
-	registry.add("SetThreadLocale", 1, [](ApiCall &call) { call.ret(1); });
-	// The default locales stand for the user's and the system's, both US English here; a language without a sublanguage takes its default.
-	registry.add("ConvertDefaultLocale", 1, [](ApiCall &call) {
-		const uint32_t locale = call.u32(0);
-		call.ret(locale == 0 || locale == 0x400 || locale == 0x800 ? 0x409 : (locale & 0xfc00) ? locale : locale | 0x400);
-	});
-	registry.add("IsValidLocale", 2, [](ApiCall &call) { call.ret(call.u32(0) == 0x409 || call.u32(0) == 0x400 || call.u32(0) == 0x800); });
-	registry.add("IsValidLocaleName", 1, [](ApiCall &call) {
-		call.ret(call[0] && compare_fold(call.wide(call[0], 85), u"en-US") == 0);
-	});
-	const auto locale_name = [](ApiCall &call, uint64_t buffer, int32_t capacity) {
-		const std::u16string name = u"en-US";
-		if (capacity && size_t(capacity) <= name.size()) {
-			call.fail(122);
-			return;
-		}
-		call.put_wide(buffer, name, size_t(capacity));
-		call.ret(name.size() + 1);
-	};
-	// The one locale there is answers for its own name, its language alone, and no name at all.
-	registry.add("ResolveLocaleName", 3, [locale_name](ApiCall &call) {
-		const auto name = call[0] ? call.wide(call[0], 85) : std::u16string{};
-		if (!name.empty() && compare_fold(name, u"en-US") != 0 && compare_fold(name, u"en") != 0) {
-			if (call[1] && call.i32(2) > 0) call.put_wide(call[1], u"", size_t(call.i32(2)));
-			call.ret(1);
-			return;
-		}
-		locale_name(call, call[1], call[1] ? call.i32(2) : 0);
-	});
-	registry.add("GetUserDefaultLocaleName", 2, [locale_name](ApiCall &call) { locale_name(call, call[0], call.i32(1)); });
-	registry.add("GetSystemDefaultLocaleName", 2, [locale_name](ApiCall &call) { locale_name(call, call[0], call.i32(1)); });
-	// A name the table does not know, as the culture-neutral "x-none" programs use, is not a locale. No name is the user's, the empty one
-	// the invariant locale.
-	registry.add("LocaleNameToLCID", 2, [](ApiCall &call) {
-		if (!call[0]) {
-			call.ret(0x409);
-			return;
-		}
-		const auto name = call.wide(call[0], 85);
-		if (name.empty()) {
-			call.ret(0x7f);
-			return;
-		}
-		if (name == u"!x-sys-default-locale") {
-			call.ret(0x409);
-			return;
-		}
-		if (const auto locale = identifier_of(name)) {
-			call.ret(*locale);
-			return;
-		}
-		call.fail(87);
-	});
-	registry.add("LCIDToLocaleName", 4, [](ApiCall &call) {
-		const uint32_t locale = call.u32(0);
-		std::u16string name;
-		if (locale == 0 || locale == 0x400 || locale == 0x800)
-			name = u"en-US";
-		else if (locale != 0x7f) {
-			const auto known = name_of(locale);
-			if (!known) {
-				call.fail(87);
-				return;
-			}
-			name = *known;
-		}
-		const int32_t capacity = call.i32(2);
-		if (capacity && size_t(capacity) <= name.size()) {
-			call.fail(122);
-			return;
-		}
-		call.put_wide(call[1], name, size_t(capacity));
-		call.ret(name.size() + 1);
-	});
-	const auto locale_info = [](ApiCall &call, uint32_t type, uint64_t buffer, int32_t capacity, bool wide) {
-		const auto text = locale_text(type);
-		if (!text) {
-			call.fail(87);
-			return;
-		}
-		if (type & locale_return_number) {
-			// The capacity counts characters: two wide ones hold the number.
-			if (capacity < (wide ? 2 : 4)) {
-				call.fail(122);
-				return;
-			}
-			call.store<uint32_t>(buffer, as_number(*text));
-			call.ret(2);
-			return;
-		}
-		const size_t needed = text->size() + 1;
-		if (!capacity) {
-			call.ret(needed);
-			return;
-		}
-		if (size_t(capacity) < needed) {
-			call.fail(122);
-			return;
-		}
-		if (wide)
-			call.put_wide(buffer, *text, size_t(capacity));
-		else
-			call.put_narrow(buffer, to_utf8(*text), size_t(capacity));
-		call.ret(needed);
-	};
-	// VerLanguageName(language, buffer, characters): the name Windows gives a language identifier in its own English interface, as
-	// version resources name the language of their strings. The count leaves out the terminator.
-	const auto language_name = [](ApiCall &call, bool wide) {
-		static const std::map<uint32_t, std::u16string_view> names{
-			{0x0000, u"Language Neutral"}, {0x0401, u"Arabic (Saudi Arabia)"}, {0x0405, u"Czech (Czech Republic)"}, {0x0406, u"Danish (Denmark)"},
-			{0x0407, u"German (Germany)"}, {0x0408, u"Greek (Greece)"}, {0x0409, u"English (United States)"}, {0x040a, u"Spanish (Spain, Traditional Sort)"},
-			{0x040b, u"Finnish (Finland)"}, {0x040c, u"French (France)"}, {0x040d, u"Hebrew (Israel)"}, {0x040e, u"Hungarian (Hungary)"},
-			{0x0410, u"Italian (Italy)"}, {0x0411, u"Japanese (Japan)"}, {0x0412, u"Korean (Korea)"}, {0x0413, u"Dutch (Netherlands)"},
-			{0x0414, u"Norwegian, Bokm\u00e5l (Norway)"}, {0x0415, u"Polish (Poland)"}, {0x0416, u"Portuguese (Brazil)"},
-			{0x0419, u"Russian (Russia)"}, {0x041b, u"Slovak (Slovakia)"}, {0x041d, u"Swedish (Sweden)"}, {0x041f, u"Turkish (Turkey)"},
-			{0x0422, u"Ukrainian (Ukraine)"}, {0x0423, u"Belarusian (Belarus)"}, {0x0424, u"Slovenian (Slovenia)"}, {0x0427, u"Lithuanian (Lithuania)"},
-			{0x0429, u"Persian (Iran)"}, {0x0439, u"Hindi (India)"}, {0x0804, u"Chinese (Simplified, PRC)"}, {0x0404, u"Chinese (Traditional, Taiwan)"},
-			{0x0809, u"English (United Kingdom)"}, {0x0816, u"Portuguese (Portugal)"}, {0x0c0a, u"Spanish (Spain, International Sort)"},
-			{0x0807, u"German (Switzerland)"}, {0x080c, u"French (Belgium)"}, {0x0c0c, u"French (Canada)"}, {0x0418, u"Romanian (Romania)"},
-			{0x041a, u"Croatian (Croatia)"}, {0x0402, u"Bulgarian (Bulgaria)"}, {0x041e, u"Thai (Thailand)"}, {0x042a, u"Vietnamese (Vietnam)"}};
-		const auto found = names.find(call.u32(0) & 0xffff);
-		const std::u16string name(found == names.end() ? u"Language Neutral" : found->second);
-		const size_t capacity = call.u32(2);
-		if (wide) {
-			if (call[1] && capacity)
-				call.put_wide(call[1], name, capacity);
-			call.ret(call[1] && capacity ? std::min(name.size(), capacity - 1) : name.size());
-		} else {
-			const auto narrow = to_utf8(name);
-			if (call[1] && capacity)
-				call.put_narrow(call[1], narrow, capacity);
-			call.ret(call[1] && capacity ? std::min(narrow.size(), capacity - 1) : narrow.size());
-		}
-	};
-	registry.add("VerLanguageNameW", 3, [language_name](ApiCall &call) { language_name(call, true); });
-	registry.add("VerLanguageNameA", 3, [language_name](ApiCall &call) { language_name(call, false); });
-	registry.add("GetLocaleInfoW", 4, [locale_info](ApiCall &call) { locale_info(call, call.u32(1), call[2], call.i32(3), true); });
-	registry.add("GetLocaleInfoA", 4, [locale_info](ApiCall &call) { locale_info(call, call.u32(1), call[2], call.i32(3), false); });
-	// GetLocaleInfoEx answers for the one locale there is, en-US, and for its neutral form "en", whose name is its own and whose parent is
-	// the invariant culture: a culture's chain of parents ends there.
-	registry.add("GetLocaleInfoEx", 4, [locale_info](ApiCall &call) {
-		const auto name = call[0] ? call.wide(call[0], 85) : std::u16string();
-		const uint32_t type = call.u32(1) & ~0x80000000U;
-		const bool neutral = !name.empty() && name.find(u'-') == name.npos && name.front() != u'!';
-		if (neutral && (type == 0x5c || type == 0x6d)) {
-			const std::u16string text = type == 0x5c ? name : u"";
-			if (!call.i32(3)) {
-				call.ret(text.size() + 1);
-				return;
-			}
-			if (size_t(call.i32(3)) < text.size() + 1) {
-				call.fail(122);
-				return;
-			}
-			call.put_wide(call[2], text, size_t(call.i32(3)));
-			call.ret(text.size() + 1);
-			return;
-		}
-		locale_info(call, call.u32(1), call[2], call.i32(3), true);
-	});
-	// GetCalendarInfo: the first value of a kind, or with CAL_RETURN_NUMBER its number in `value`.
-	const auto calendar_info = [](ApiCall &call, uint32_t calendar, uint32_t type, uint64_t buffer, int32_t capacity, uint64_t value) {
-		const auto values = calendar_values(type);
-		if (calendar != 1 || values.empty()) {
-			call.fail(87);
-			return;
-		}
-		if (type & 0x20000000) {
-			if (!value) {
-				call.fail(87);
-				return;
-			}
-			uint32_t number = 0;
-			for (const auto character : values[0])
-				number = number * 10 + uint32_t(character - u'0');
-			call.store<uint32_t>(value, number);
-			call.ret(2);
-			return;
-		}
-		const size_t needed = values[0].size() + 1;
-		if (!capacity) {
-			call.ret(needed);
-			return;
-		}
-		if (size_t(capacity) < needed) {
-			call.fail(122);
-			return;
-		}
-		call.put_wide(buffer, values[0], size_t(capacity));
-		call.ret(needed);
-	};
-	registry.add("GetCalendarInfoEx", 7, [calendar_info](ApiCall &call) {
-		calendar_info(call, call.u32(1), call.u32(3), call[4], call.i32(5), call[6]);
-	});
-	registry.add("GetCalendarInfoW", 6, [calendar_info](ApiCall &call) {
-		calendar_info(call, call.u32(1), call.u32(2), call[3], call.i32(4), call[5]);
-	});
-
-	const auto format_date_time = [](ApiCall &call, bool date, uint64_t flags_index, uint64_t time_index, uint64_t format_index,
-		uint64_t buffer_index, uint64_t size_index) {
-		const uint32_t flags = call.u32(flags_index);
-		uint16_t fields[8];
-		if (call[time_index]) {
-			const auto bytes = call.read(call[time_index], 16);
-			std::memcpy(fields, bytes.data(), 16);
-		} else {
-			timespec now{};
-			::clock_gettime(CLOCK_REALTIME, &now);
-			tm local{};
-			::localtime_r(&now.tv_sec, &local);
-			const uint16_t current[8] = {uint16_t(local.tm_year + 1900), uint16_t(local.tm_mon + 1), uint16_t(local.tm_wday), uint16_t(local.tm_mday),
-				uint16_t(local.tm_hour), uint16_t(local.tm_min), uint16_t(local.tm_sec), uint16_t(now.tv_nsec / 1000000)};
-			std::memcpy(fields, current, 16);
-		}
-		std::u16string pattern;
-		if (call[format_index])
-			pattern = call.wide(call[format_index]);
-		else if (date)
-			pattern = flags & 2 ? u"dddd, MMMM d, yyyy" : u"M/d/yyyy";
-		else {
-			pattern = flags & 0x8 ? u"HH:mm:ss" : u"h:mm:ss tt";
-			if (flags & 2) pattern = flags & 0x8 ? u"HH:mm" : u"h:mm tt";
-			if (flags & 1) pattern = flags & 0x8 ? u"HH" : u"h tt";
-			if (flags & 4) {
-				const auto marker = pattern.find(u" tt");
-				if (marker != pattern.npos) pattern.erase(marker);
-			}
-		}
-		const auto text = picture(pattern, fields, date);
-		const int32_t capacity = call.i32(size_index);
-		if (!capacity) {
-			call.ret(text.size() + 1);
-			return;
-		}
-		if (size_t(capacity) <= text.size()) {
-			call.fail(122);
-			return;
-		}
-		call.put_wide(call[buffer_index], text, size_t(capacity));
-		call.ret(text.size() + 1);
-	};
-	registry.add("GetDateFormatW", 6, [format_date_time](ApiCall &call) { format_date_time(call, true, 1, 2, 3, 4, 5); });
-	registry.add("GetDateFormatEx", 7, [format_date_time](ApiCall &call) { format_date_time(call, true, 1, 2, 3, 4, 5); });
-	registry.add("GetTimeFormatW", 6, [format_date_time](ApiCall &call) { format_date_time(call, false, 1, 2, 3, 4, 5); });
-	registry.add("GetTimeFormatEx", 6, [format_date_time](ApiCall &call) { format_date_time(call, false, 1, 2, 3, 4, 5); });
+	registry.add("GetOEMCP", 0, [](ApiCall &call) { call.ret(system_oem_page()); });
 
 	// The message comes from the text given, a module's message table or the system's; its inserts from an array of arguments or from the
 	// caller's va_list, one pointer-wide slot each.
@@ -1535,7 +1067,7 @@ void register_text_api(ApiRegistry &registry, KernelContext &context)
 		const uint32_t flags = call.u32(0);
 		std::optional<std::u16string> text;
 		if (flags & 0x400)
-			text = wide ? call.wide(call[1]) : decode_ansi(call.narrow(call[1]), 0);
+			text = wide ? call.wide(call[1]) : decode_ansi(call.narrow(call[1]), system_ansi_page());
 		else {
 			if (flags & 0x800)
 				text = module_message(context, call[1], call.u32(2), call.u32(3));

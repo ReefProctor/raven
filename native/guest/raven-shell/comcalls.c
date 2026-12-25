@@ -126,6 +126,20 @@ HRESULT WINAPI CoDisableCallCancellation(void *reserved)
 	return S_OK;
 }
 
+/* Every call that leaves a thread is over when it returns, so there is no object that could cancel one. */
+HRESULT WINAPI CoGetCancelObject(DWORD thread, REFIID iid, void **out)
+{
+	if (!out)
+		return E_INVALIDARG;
+	*out = NULL;
+	return RPC_E_NO_CONTEXT;
+}
+
+HRESULT WINAPI CoSetCancelObject(IUnknown *object)
+{
+	return S_OK;
+}
+
 /* The hooks of a process see the calls that leave its machine, and none does. */
 HRESULT WINAPI CoRegisterChannelHook(REFGUID extension, IChannelHook *hook)
 {
@@ -230,16 +244,4 @@ BOOL WINAPI CoFileTimeToDosDateTime(FILETIME *time, LPWORD date, LPWORD hour)
 BOOL WINAPI CoDosDateTimeToFileTime(WORD date, WORD hour, FILETIME *time)
 {
 	return DosDateTimeToFileTime(date, hour, time);
-}
-
-HRESULT WINAPI FreePropVariantArray(ULONG count, PROPVARIANT *values)
-{
-	HRESULT result = S_OK;
-	ULONG index;
-	if (count && !values)
-		return E_INVALIDARG;
-	for (index = 0; index < count; ++index)
-		if (FAILED(PropVariantClear(&values[index])))
-			result = STG_E_INVALIDPARAMETER;
-	return result;
 }

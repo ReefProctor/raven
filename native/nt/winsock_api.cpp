@@ -1,5 +1,6 @@
 #include "child_process.h"
 #include "completion_port.h"
+#include "file_objects.h"
 #include "kernel_context.h"
 #include "sandbox.h"
 #include "winsock_socket.h"
@@ -20,7 +21,9 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace raven {
@@ -1418,6 +1421,149 @@ void register_winsock_api(ApiRegistry &registry, KernelContext &context)
 		call.ret(1);
 	});
 
+	// TransmitFile and TransmitPackets send pieces of memory and of files one after the other; the host sends the files itself.
+	struct Piece {
+		std::vector<uint8_t> memory;
+		std::shared_ptr<FileObject> file;
+		off_t offset = 0;
+		uint64_t left = 0;
+	};
+	struct Transmission {
+		std::shared_ptr<SocketObject> socket;
+		std::vector<Piece> pieces;
+		size_t current = 0;
+		uint64_t sent = 0;
+		bool disconnect = false;
+	};
+	// Sends what the socket takes: true when nothing is left or it failed, with the error.
+	const auto advance = [](Transmission &work, uint32_t &error) {
+		constexpr size_t most = 1 << 20;
+		for (; work.current < work.pieces.size(); ++work.current) {
+			auto &piece = work.pieces[work.current];
+			while (piece.left) {
+				const size_t wanted = size_t(std::min<uint64_t>(piece.left, most));
+				const auto count = piece.file ? ::sendfile(work.socket->descriptor, piece.file->descriptor, &piece.offset, wanted)
+					: ::send(work.socket->descriptor, piece.memory.data() + (piece.memory.size() - piece.left), wanted, MSG_NOSIGNAL | MSG_DONTWAIT);
+				if (count < 0 && errno == EINTR)
+					continue;
+				if (count < 0) {
+					error = errno == EAGAIN ? 0 : wsa_error(errno);
+					return errno != EAGAIN;
+				}
+				// A file that ends before its count is sent as far as it goes.
+				if (!count)
+					break;
+				piece.left -= uint64_t(count);
+				work.sent += uint64_t(count);
+			}
+		}
+		if (work.disconnect)
+			::shutdown(work.socket->descriptor, SHUT_RDWR);
+		error = 0;
+		return true;
+	};
+	const auto begin_transmission = [fail, finish, wait_ready, advance, &reactor](ApiCall &call, const std::shared_ptr<Transmission> &work, uint64_t overlapped) {
+		const size_t width = call.pointer_width();
+		uint32_t error = 0;
+		bool done = advance(*work, error);
+		if (!overlapped)
+			while (!done) {
+				wait_ready(work->socket->descriptor, POLLOUT, std::nullopt);
+				done = advance(*work, error);
+			}
+		if (done && error) {
+			fail(call, error, 0);
+			return;
+		}
+		if (done) {
+			if (overlapped)
+				finish(work->socket, overlapped, width, 0, work->sent, true);
+			call.ret(1);
+			return;
+		}
+		reactor.add([work, advance, finish, overlapped, width] {
+			constexpr uint32_t aborted = 995;
+			uint32_t failure = work->socket->closed ? aborted : 0;
+			if (!failure && !advance(*work, failure))
+				return false;
+			finish(work->socket, overlapped, width, failure, work->sent, false);
+			return true;
+		}, work->socket->descriptor, short(POLLOUT));
+		fail(call, 997, 0);
+	};
+	const auto memory_piece = [](ApiCall &call, uint64_t address, uint32_t length) {
+		Piece piece;
+		if (address && length)
+			piece.memory = call.read(address, length);
+		piece.left = piece.memory.size();
+		return piece;
+	};
+	// A length of zero stands for the rest of the file, and no offset for its file pointer, which moves past what is sent.
+	const auto file_piece = [](const std::shared_ptr<FileObject> &file, std::optional<uint64_t> offset, uint64_t length) {
+		Piece piece;
+		std::lock_guard lock(file->transfer);
+		struct stat about{};
+		::fstat(file->descriptor, &about);
+		piece.file = file;
+		piece.offset = offset ? off_t(*offset) : ::lseek(file->descriptor, 0, SEEK_CUR);
+		const uint64_t rest = about.st_size > piece.offset ? uint64_t(about.st_size - piece.offset) : 0;
+		piece.left = length ? std::min(length, rest) : rest;
+		if (!offset)
+			::lseek(file->descriptor, piece.offset + off_t(piece.left), SEEK_SET);
+		return piece;
+	};
+	constexpr uint32_t transmit_disconnect = 1;
+	// TransmitFile(socket, file, length, size of a send, overlapped, what goes before and after, flags).
+	registry.add("TransmitFile", 7, [socket_of, fail, memory_piece, file_piece, begin_transmission, &objects](ApiCall &call) {
+		const auto socket = socket_of(call[0]);
+		const auto file = call[1] ? objects.object_as<FileObject>(call[1]) : nullptr;
+		if (!socket || (call[1] && (!file || file->directory || !file->readable()))) {
+			fail(call, socket ? 6 : wsaenotsock, 0);
+			return;
+		}
+		const size_t width = call.pointer_width();
+		const auto work = std::make_shared<Transmission>();
+		work->socket = socket;
+		work->disconnect = call.u32(6) & transmit_disconnect;
+		// TRANSMIT_FILE_BUFFERS: the head and its length, then the tail and its.
+		const uint64_t around = call[5];
+		if (around)
+			work->pieces.push_back(memory_piece(call, call.load_pointer(around), call.load<uint32_t>(around + width)));
+		if (file)
+			work->pieces.push_back(file_piece(file, call[4] ? std::optional(call.load<uint64_t>(call[4] + 2 * width)) : std::nullopt, call.u32(2)));
+		if (around)
+			work->pieces.push_back(memory_piece(call, call.load_pointer(around + 2 * width), call.load<uint32_t>(around + 3 * width)));
+		begin_transmission(call, work, call[4]);
+	});
+	// TransmitPackets(socket, elements, count, size of a send, overlapped, flags): each element is memory or a part of a file.
+	registry.add("TransmitPackets", 6, [socket_of, fail, memory_piece, file_piece, begin_transmission, &objects](ApiCall &call) {
+		constexpr uint32_t element_size = 24, element_memory = 1, element_file = 2;
+		const auto socket = socket_of(call[0]);
+		if (!socket || (call.u32(2) && !call[1])) {
+			fail(call, socket ? wsaeinval : wsaenotsock, 0);
+			return;
+		}
+		const auto work = std::make_shared<Transmission>();
+		work->socket = socket;
+		work->disconnect = call.u32(5) & transmit_disconnect;
+		for (uint32_t index = 0; index < call.u32(2); ++index) {
+			const uint64_t at = call[1] + uint64_t(index) * element_size;
+			const auto kind = call.load<uint32_t>(at), length = call.load<uint32_t>(at + 4);
+			if (kind & element_memory) {
+				work->pieces.push_back(memory_piece(call, call.load_pointer(at + 8), length));
+				continue;
+			}
+			const auto file = kind & element_file ? objects.object_as<FileObject>(call.load_pointer(at + 16)) : nullptr;
+			if (!file || file->directory || !file->readable()) {
+				fail(call, wsaeinval, 0);
+				return;
+			}
+			const auto offset = call.load<int64_t>(at + 8);
+			work->pieces.push_back(file_piece(file, offset < 0 ? std::nullopt : std::optional(uint64_t(offset)), length));
+		}
+		begin_transmission(call, work, call[4]);
+	});
+
 	// Completion ports: one queue that overlapped operations report to and worker threads take from.
 	context.threads.add_pump([&reactor] { reactor.poll(); });
 	constexpr uint32_t modify_completion = 2;
@@ -2276,6 +2422,8 @@ void register_winsock_api(ApiRegistry &registry, KernelContext &context)
 		} else if (code == sio_get_extension_function && call[2] && call.u32(3) >= 16 && call[4] && call.u32(5) >= call.pointer_width()) {
 			static constexpr struct { uint32_t first; uint16_t second, third; uint8_t rest[8]; const char *name; } known[] = {
 				{0x25a207b9, 0xddf3, 0x4660, {0x8e, 0xe9, 0x76, 0xe5, 0x8c, 0x74, 0x06, 0x3e}, "ConnectEx"},
+				{0xb5367df0, 0xcbac, 0x11cf, {0x95, 0xca, 0x00, 0x80, 0x5f, 0x48, 0xa1, 0x92}, "TransmitFile"},
+				{0xd9689da0, 0x1f90, 0x11d3, {0x99, 0x71, 0x00, 0xc0, 0x4f, 0x68, 0xc8, 0x76}, "TransmitPackets"},
 				{0xb5367df1, 0xcbac, 0x11cf, {0x95, 0xca, 0x00, 0x80, 0x5f, 0x48, 0xa1, 0x92}, "AcceptEx"},
 				{0xb5367df2, 0xcbac, 0x11cf, {0x95, 0xca, 0x00, 0x80, 0x5f, 0x48, 0xa1, 0x92}, "GetAcceptExSockaddrs"},
 				{0x7fda2e11, 0x8630, 0x436f, {0xa0, 0x31, 0xf5, 0x36, 0xa6, 0xee, 0xc1, 0x57}, "DisconnectEx"},

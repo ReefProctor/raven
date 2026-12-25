@@ -1,16 +1,17 @@
 /* SPDX-License-Identifier: MIT */
 #include "js.h"
+#include "host_safety.h"
 
 /* What JScript adds for its hosts: ActiveXObject and GetObject, Enumerator over collections and VBArray over safe arrays. */
 
-HRESULT js_create_object(const WCHAR *name, IDispatch **out)
+HRESULT js_create_object(engine *en, const WCHAR *name, IDispatch **out)
 {
 	CLSID clsid;
 	*out = NULL;
 	HRESULT hr = name[0] == L'{' ? CLSIDFromString(name, &clsid) : CLSIDFromProgID(name, &clsid);
 	if (FAILED(hr))
 		return hr;
-	return CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER, &IID_IDispatch, (void **)out);
+	return create_for_host(en->site, en->safety, &clsid, out);
 }
 
 static BOOL object_result(engine *en, IDispatch *dispatch, js_value *result)
@@ -27,7 +28,7 @@ static BOOL activex_ctor(engine *en, js_value self, UINT argc, js_value *argv, j
 	if (!js_to_string(en, js_arg(argc, argv, 0), &name))
 		return FALSE;
 	IDispatch *dispatch;
-	HRESULT hr = js_create_object(name->text, &dispatch);
+	HRESULT hr = js_create_object(en, name->text, &dispatch);
 	js_string_release(name);
 	if (FAILED(hr) || !dispatch)
 		return js_throw_error(en, L"Error", JS_E_CANNOT_CREATE, NULL);
@@ -36,7 +37,6 @@ static BOOL activex_ctor(engine *en, js_value self, UINT argc, js_value *argv, j
 
 static BOOL global_get_object(engine *en, js_value self, UINT argc, js_value *argv, js_value *result, js_object *callee)
 {
-	/* GetObject(path) binds a moniker; GetObject("", class) asks for the running object of the class. */
 	js_string *path = NULL, *name = NULL;
 	if (!js_to_string(en, js_arg(argc, argv, 0), &path))
 		return FALSE;
@@ -44,22 +44,8 @@ static BOOL global_get_object(engine *en, js_value self, UINT argc, js_value *ar
 		js_string_release(path);
 		return FALSE;
 	}
-	IDispatch *dispatch = NULL;
-	HRESULT hr;
-	if (path->length)
-		hr = CoGetObject(path->text, NULL, &IID_IDispatch, (void **)&dispatch);
-	else if (name) {
-		CLSID clsid;
-		IUnknown *unknown = NULL;
-		hr = name->text[0] == L'{' ? CLSIDFromString(name->text, &clsid) : CLSIDFromProgID(name->text, &clsid);
-		if (SUCCEEDED(hr))
-			hr = GetActiveObject(&clsid, NULL, &unknown);
-		if (SUCCEEDED(hr)) {
-			hr = IUnknown_QueryInterface(unknown, &IID_IDispatch, (void **)&dispatch);
-			IUnknown_Release(unknown);
-		}
-	} else
-		hr = E_INVALIDARG;
+	IDispatch *dispatch;
+	const HRESULT hr = object_for_host(en->site, en->safety, path->text, name ? name->text : NULL, &dispatch);
 	js_string_release(path);
 	js_string_release(name);
 	if (FAILED(hr) || !dispatch)

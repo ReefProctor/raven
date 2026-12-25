@@ -18,11 +18,6 @@ using Names = std::initializer_list<std::pair<const char *, uint32_t>>;
 constexpr uint32_t error_invalid_handle = 6, error_invalid_parameter = 87, error_not_implemented = 120, error_datatype_mismatch = 1629;
 constexpr uint32_t mouse_pointer = 1, type_mouse_pointer = 4;
 
-uint32_t message_time()
-{
-	return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-}
-
 struct Point {
 	double x = 0, y = 0;
 };
@@ -149,6 +144,17 @@ void NativeWindows::register_pointer_api(ApiRegistry &registry)
 			write_pointer_info(call, call[3]);
 		call.store<uint32_t>(call[1], 1);
 		call.store<uint32_t>(call[2], 1);
+		call.ret(1);
+	});
+	// INPUT_TRANSFORM, a matrix of four by four floats: the mouse's points are not transformed.
+	registry.add("GetPointerInputTransform", 3, [](ApiCall &call) {
+		if (call.u32(0) != mouse_pointer || !call[2]) {
+			call.fail(error_invalid_parameter);
+			return;
+		}
+		for (uint32_t matrix = 0; matrix < std::max(1U, call.u32(1)); ++matrix)
+			for (uint32_t place = 0; place < 16; ++place)
+				call.store<float>(call[2] + (matrix * 16 + place) * sizeof(float), place % 5 ? 0.0F : 1.0F);
 		call.ret(1);
 	});
 	registry.add("SkipPointerFrameMessages", 1, [](ApiCall &call) {

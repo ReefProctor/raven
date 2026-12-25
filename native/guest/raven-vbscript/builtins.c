@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "vbs.h"
 
+#include <olectl.h>
+
 /* The functions and constants VBScript gives every script. Where oleaut32 has the operation (rounding, formatting, month names) it does
  * the work, so results match the variant rules the rest of the engine follows. */
 
@@ -57,14 +59,7 @@ static BOOL set_date(builtin_call *c, DATE value)
 
 static BOOL failed(builtin_call *c, HRESULT hr)
 {
-	switch (hr) {
-	case DISP_E_TYPEMISMATCH: return vbs_raise(c->failure, VBS_E_TYPE_MISMATCH, NULL);
-	case DISP_E_OVERFLOW: return vbs_raise(c->failure, VBS_E_OVERFLOW, NULL);
-	case DISP_E_DIVBYZERO: return vbs_raise(c->failure, VBS_E_DIVISION, NULL);
-	case E_OUTOFMEMORY: return vbs_raise(c->failure, VBS_E_OUT_OF_MEMORY, NULL);
-	case E_INVALIDARG: return vbs_raise(c->failure, VBS_E_ARGUMENT, NULL);
-	}
-	return vbs_raise(c->failure, VBS_E_ARGUMENT, NULL);
+	return hr == E_INVALIDARG ? vbs_raise(c->failure, VBS_E_ARGUMENT, NULL) : vbs_raise_result(c->failure, hr);
 }
 
 static const VARIANT *deref(const VARIANT *v)
@@ -484,7 +479,7 @@ static BOOL fn_asc(builtin_call *c, BOOL wide)
 	return set_short(c, n == 1 ? (BYTE)bytes[0] : (SHORT)first);
 }
 
-static BOOL fn_ascb(builtin_call *c) { return fn_asc(c, FALSE); }
+static BOOL fn_asca(builtin_call *c) { return fn_asc(c, FALSE); }
 static BOOL fn_ascw(builtin_call *c) { return fn_asc(c, TRUE); }
 
 static BOOL fn_chr(builtin_call *c, BOOL wide)
@@ -507,8 +502,185 @@ static BOOL fn_chr(builtin_call *c, BOOL wide)
 	return set_text(c, &ch, 1);
 }
 
-static BOOL fn_chrb(builtin_call *c) { return fn_chr(c, FALSE); }
+static BOOL fn_chra(builtin_call *c) { return fn_chr(c, FALSE); }
 static BOOL fn_chrw(builtin_call *c) { return fn_chr(c, TRUE); }
+
+/* The functions whose names end in B take a string as bytes: its length, places and counts are of bytes, not of characters. */
+
+static BOOL set_bytes(builtin_call *c, const BYTE *bytes, UINT length)
+{
+	return set_bstr(c, SysAllocStringByteLen((const char *)bytes, length));
+}
+
+static BOOL fn_lenb(builtin_call *c)
+{
+	BSTR text;
+	if (is_null_arg(c, 0))
+		return null_result(c);
+	if (!text_arg(c, 0, &text))
+		return FALSE;
+	set_long(c, SysStringByteLen(text));
+	SysFreeString(text);
+	return TRUE;
+}
+
+/* Bytes from `start` (the first is 1) on, or the last ones when `start` is 0. */
+static BOOL part_of_bytes(builtin_call *c, LONG start, LONG count)
+{
+	BSTR text;
+	if (!text_arg(c, 0, &text))
+		return FALSE;
+	const UINT length = SysStringByteLen(text);
+	const UINT from = !start ? length - min((UINT)count, length) : min((UINT)start - 1, length);
+	const BOOL fine = set_bytes(c, (const BYTE *)text + from, min((UINT)count, length - from));
+	SysFreeString(text);
+	return fine;
+}
+
+static BOOL edge_bytes(builtin_call *c, BOOL right)
+{
+	LONG count;
+	if (is_null_arg(c, 0))
+		return null_result(c);
+	if (!long_arg(c, 1, &count))
+		return FALSE;
+	return count < 0 ? vbs_raise(c->failure, VBS_E_ARGUMENT, NULL) : part_of_bytes(c, right ? 0 : 1, count);
+}
+
+static BOOL fn_leftb(builtin_call *c) { return edge_bytes(c, FALSE); }
+static BOOL fn_rightb(builtin_call *c) { return edge_bytes(c, TRUE); }
+
+static BOOL fn_midb(builtin_call *c)
+{
+	LONG start, count;
+	if (is_null_arg(c, 0))
+		return null_result(c);
+	if (!long_arg(c, 1, &start) || !long_or(c, 2, 0x7fffffff, &count))
+		return FALSE;
+	return start < 1 || count < 0 ? vbs_raise(c->failure, VBS_E_ARGUMENT, NULL) : part_of_bytes(c, start, count);
+}
+
+/* InStrB([start,] text, find[, compare]): the bytes are compared as they are. */
+static BOOL fn_instrb(builtin_call *c)
+{
+	const UINT first = c->count >= 3;
+	LONG start = 1, found = 0;
+	BSTR text, find;
+	if (first && !long_arg(c, 0, &start))
+		return FALSE;
+	if (start < 1)
+		return vbs_raise(c->failure, VBS_E_ARGUMENT, NULL);
+	if (is_null_arg(c, first) || is_null_arg(c, first + 1))
+		return null_result(c);
+	if (!text_arg(c, first, &text))
+		return FALSE;
+	if (!text_arg(c, first + 1, &find)) {
+		SysFreeString(text);
+		return FALSE;
+	}
+	const UINT length = SysStringByteLen(text), wanted = SysStringByteLen(find);
+	for (UINT at = (UINT)start - 1; !found && at < length && at + wanted <= length; ++at)
+		if (!memcmp((const BYTE *)text + at, find, wanted))
+			found = (LONG)at + 1;
+	SysFreeString(text);
+	SysFreeString(find);
+	return set_long(c, found);
+}
+
+static BOOL fn_ascb(builtin_call *c)
+{
+	BSTR text;
+	if (!text_arg(c, 0, &text))
+		return FALSE;
+	const BOOL any = SysStringByteLen(text) != 0;
+	const BYTE first = any ? *(const BYTE *)text : 0;
+	SysFreeString(text);
+	return any ? set_short(c, first) : vbs_raise(c->failure, VBS_E_ARGUMENT, NULL);
+}
+
+static BOOL fn_chrb(builtin_call *c)
+{
+	LONG code;
+	if (!long_arg(c, 0, &code))
+		return FALSE;
+	const BYTE one = (BYTE)code;
+	return code < 0 || code > 255 ? vbs_raise(c->failure, VBS_E_ARGUMENT, NULL) : set_bytes(c, &one, 1);
+}
+
+/* Escape leaves letters, digits and these signs alone; the rest is %xx, or %uxxxx past the first 256 characters. */
+static BOOL fn_escape(builtin_call *c)
+{
+	static const WCHAR digits[] = L"0123456789ABCDEF", alone[] = L"*+-./@_";
+	BSTR text, out;
+	UINT made = 0;
+	if (is_null_arg(c, 0))
+		return null_result(c);
+	if (!text_arg(c, 0, &text))
+		return FALSE;
+	const UINT length = SysStringLen(text);
+	if ((out = SysAllocStringLen(NULL, length * 6)))
+		for (UINT at = 0; at < length; ++at) {
+			const WCHAR one = text[at];
+			const BOOL plain = (one >= '0' && one <= '9') || (one >= 'A' && one <= 'Z') || (one >= 'a' && one <= 'z') || (one && wcschr(alone, one));
+			if (plain) {
+				out[made++] = one;
+				continue;
+			}
+			out[made++] = '%';
+			if (one > 0xff) {
+				out[made++] = 'u';
+				out[made++] = digits[one >> 12];
+				out[made++] = digits[one >> 8 & 15];
+			}
+			out[made++] = digits[one >> 4 & 15];
+			out[made++] = digits[one & 15];
+		}
+	SysFreeString(text);
+	const BOOL fine = out ? set_text(c, out, made) : set_bstr(c, NULL);
+	SysFreeString(out);
+	return fine;
+}
+
+/* The value of this many hexadecimal digits, or -1. */
+static int hexadecimal(const WCHAR *text, UINT digits)
+{
+	int value = 0;
+	for (; digits; --digits, ++text) {
+		const WCHAR letter = *text | 0x20;
+		if (*text >= '0' && *text <= '9')
+			value = value << 4 | (*text - '0');
+		else if (letter >= 'a' && letter <= 'f')
+			value = value << 4 | (letter - 'a' + 10);
+		else
+			return -1;
+	}
+	return value;
+}
+
+static BOOL fn_unescape(builtin_call *c)
+{
+	BSTR text;
+	UINT made = 0;
+	if (is_null_arg(c, 0))
+		return null_result(c);
+	if (!text_arg(c, 0, &text))
+		return FALSE;
+	const UINT length = SysStringLen(text);
+	for (UINT at = 0; at < length;) {
+		const UINT left = length - at;
+		int value = -1;
+		if (text[at] == '%' && left >= 6 && (text[at + 1] | 0x20) == 'u' && (value = hexadecimal(text + at + 2, 4)) >= 0)
+			at += 6;
+		else if (text[at] == '%' && left >= 3 && (value = hexadecimal(text + at + 1, 2)) >= 0)
+			at += 3;
+		else
+			value = text[at++];
+		text[made++] = (WCHAR)value;
+	}
+	const BOOL fine = set_text(c, text, made);
+	SysFreeString(text);
+	return fine;
+}
 
 /* Arrays. */
 
@@ -1299,7 +1471,26 @@ static BOOL fn_createobject(builtin_call *c)
 
 static BOOL fn_getobject(builtin_call *c)
 {
-	return vbs_raise(c->failure, VBS_E_CANNOT_CREATE, NULL);
+	BSTR name = NULL, program = NULL;
+	IDispatch *object = NULL;
+	if (given(c, 0) && !text_arg(c, 0, &name))
+		return FALSE;
+	if (given(c, 1) && !text_arg(c, 1, &program)) {
+		SysFreeString(name);
+		return FALSE;
+	}
+	const HRESULT hr = vbs_find_object(c->en, given(c, 0) ? name ? name : L"" : NULL, given(c, 1) ? program ? program : L"" : NULL, &object);
+	SysFreeString(name);
+	SysFreeString(program);
+	if (FAILED(hr)) {
+		/* Without a class no part of the name says what to make. */
+		const BOOL unknown = hr == MK_E_SYNTAX || hr == MK_E_CANTOPENFILE || hr == MK_E_UNAVAILABLE;
+		return !given(c, 0) || hr == CO_E_CLASSSTRING ? vbs_raise(c->failure, VBS_E_CANNOT_CREATE, NULL) :
+			unknown ? vbs_raise(c->failure, VBS_E_NAME_NOT_FOUND, NULL) : failed(c, hr);
+	}
+	V_VT(c->result) = VT_DISPATCH;
+	V_DISPATCH(c->result) = object;
+	return TRUE;
 }
 
 static BOOL fn_getref(builtin_call *c)
@@ -1352,6 +1543,19 @@ static BOOL fn_rgb(builtin_call *c)
 	return set_long(c, r | (g << 8) | (b << 16));
 }
 
+static HWND owner_window(builtin_call *c)
+{
+	HWND owner = NULL;
+	if (c->en->site) {
+		IActiveScriptSiteWindow *window = NULL;
+		if (SUCCEEDED(IActiveScriptSite_QueryInterface(c->en->site, &IID_IActiveScriptSiteWindow, (void **)&window)) && window) {
+			IActiveScriptSiteWindow_GetWindow(window, &owner);
+			IActiveScriptSiteWindow_Release(window);
+		}
+	}
+	return owner;
+}
+
 static BOOL fn_msgbox(builtin_call *c)
 {
 	BSTR text, title = NULL;
@@ -1362,18 +1566,150 @@ static BOOL fn_msgbox(builtin_call *c)
 		SysFreeString(text);
 		return FALSE;
 	}
-	HWND owner = NULL;
-	if (c->en->site) {
-		IActiveScriptSiteWindow *window = NULL;
-		if (SUCCEEDED(IActiveScriptSite_QueryInterface(c->en->site, &IID_IActiveScriptSiteWindow, (void **)&window)) && window) {
-			IActiveScriptSiteWindow_GetWindow(window, &owner);
-			IActiveScriptSiteWindow_Release(window);
-		}
-	}
-	int answer = MessageBoxW(owner, text, title ? title : L"VBScript", (UINT)buttons);
+	int answer = MessageBoxW(owner_window(c), text, title ? title : L"VBScript", (UINT)buttons);
 	SysFreeString(text);
 	SysFreeString(title);
 	return set_long(c, answer);
+}
+
+/* InputBox builds its dialog here: the question, a line to answer in, and two buttons. */
+
+enum { ASK_TEXT = 100, ASK_ANSWER };
+
+typedef struct {
+	const WCHAR *prompt, *title, *answer;
+	BOOL placed;
+	LONG x, y;
+	BSTR given;
+} question;
+
+static INT_PTR CALLBACK ask_message(HWND dialog, UINT message, WPARAM wparam, LPARAM lparam)
+{
+	question *const own = (question *)GetWindowLongPtrW(dialog, DWLP_USER);
+	if (message == WM_INITDIALOG) {
+		question *const now = (question *)lparam;
+		SetWindowLongPtrW(dialog, DWLP_USER, lparam);
+		SetWindowTextW(dialog, now->title);
+		SetDlgItemTextW(dialog, ASK_TEXT, now->prompt);
+		SetDlgItemTextW(dialog, ASK_ANSWER, now->answer);
+		/* The place is given in twentieths of a point. */
+		if (now->placed) {
+			const HDC screen = GetDC(NULL);
+			const int across = GetDeviceCaps(screen, LOGPIXELSX), down = GetDeviceCaps(screen, LOGPIXELSY);
+			ReleaseDC(NULL, screen);
+			SetWindowPos(dialog, NULL, MulDiv(now->x, across, 1440), MulDiv(now->y, down, 1440), 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+		}
+		SetForegroundWindow(dialog);
+		return TRUE;
+	}
+	if (message == WM_COMMAND && (LOWORD(wparam) == IDOK || LOWORD(wparam) == IDCANCEL)) {
+		if (LOWORD(wparam) == IDOK) {
+			const int length = GetWindowTextLengthW(GetDlgItem(dialog, ASK_ANSWER));
+			if ((own->given = SysAllocStringLen(NULL, length)))
+				GetDlgItemTextW(dialog, ASK_ANSWER, own->given, length + 1);
+		}
+		EndDialog(dialog, LOWORD(wparam));
+		return TRUE;
+	}
+	return FALSE;
+}
+
+static WORD *template_text(WORD *to, const WCHAR *text)
+{
+	const size_t length = wcslen(text) + 1;
+	memcpy(to, text, length * sizeof(WCHAR));
+	return to + length;
+}
+
+static WORD *template_item(WORD *to, DWORD style, short x, short y, short width, short height, WORD id, WORD kind, const WCHAR *text)
+{
+	DLGITEMTEMPLATE *const item = (DLGITEMTEMPLATE *)(((ULONG_PTR)to + 3) & ~(ULONG_PTR)3);
+	*item = (DLGITEMTEMPLATE){ WS_CHILD | WS_VISIBLE | style, 0, x, y, width, height, id };
+	to = (WORD *)(item + 1);
+	*to++ = 0xffff;
+	*to++ = kind;
+	to = template_text(to, text);
+	*to++ = 0;
+	return to;
+}
+
+static BOOL ask(question *own, HWND owner)
+{
+	__attribute__((aligned(4))) WORD space[256] = { 0 };
+	DLGTEMPLATE *const dialog = (DLGTEMPLATE *)space;
+	*dialog = (DLGTEMPLATE){ DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 4, 0, 0, 250, 90 };
+	WORD *to = (WORD *)(dialog + 1);
+	/* No menu, the usual class and no title yet, then the font. */
+	to += 3;
+	*to++ = 8;
+	to = template_text(to, L"MS Shell Dlg");
+	to = template_item(to, SS_LEFT | SS_NOPREFIX, 7, 7, 175, 55, ASK_TEXT, 0x82, L"");
+	to = template_item(to, ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 7, 70, 236, 13, ASK_ANSWER, 0x81, L"");
+	to = template_item(to, BS_DEFPUSHBUTTON | WS_TABSTOP, 193, 7, 50, 14, IDOK, 0x80, L"OK");
+	template_item(to, BS_PUSHBUTTON | WS_TABSTOP, 193, 25, 50, 14, IDCANCEL, 0x80, L"Cancel");
+	return DialogBoxIndirectParamW(NULL, dialog, owner, ask_message, (LPARAM)own) == IDOK;
+}
+
+/* InputBox(prompt[, title[, default[, x, y[, help, context]]]]): empty when the user gives up. */
+static BOOL fn_inputbox(builtin_call *c)
+{
+	BSTR texts[3] = { NULL };
+	question own = { L"", L"VBScript", L"" };
+	BOOL fine = TRUE;
+	for (UINT index = 0; fine && index < ARRAYSIZE(texts); ++index)
+		fine = !given(c, index) || text_arg(c, index, &texts[index]);
+	own.placed = given(c, 3) && given(c, 4);
+	fine = fine && long_or(c, 3, 0, &own.x) && long_or(c, 4, 0, &own.y);
+	if (texts[0])
+		own.prompt = texts[0];
+	if (texts[1])
+		own.title = texts[1];
+	if (texts[2])
+		own.answer = texts[2];
+	if (fine && ask(&own, owner_window(c)))
+		fine = set_bstr(c, own.given);
+	else if (fine)
+		V_VT(c->result) = VT_EMPTY;
+	for (UINT index = 0; index < ARRAYSIZE(texts); ++index)
+		SysFreeString(texts[index]);
+	return fine;
+}
+
+static BOOL fn_getlocale(builtin_call *c) { return set_long(c, c->en->locale); }
+
+/* SetLocale takes a number or a name such as "en-gb", 0 and "" being the user's own, and gives back the one before. */
+static BOOL fn_setlocale(builtin_call *c)
+{
+	const LCID before = c->en->locale;
+	const VARIANT *const wanted = deref(&c->args[0]);
+	LONG number = 0;
+	BSTR name = NULL;
+	if (V_VT(wanted) == VT_BSTR ? !text_arg(c, 0, &name) : !long_arg(c, 0, &number))
+		return FALSE;
+	LCID now = number ? (LCID)number : name && SysStringLen(name) ? LocaleNameToLCID(name, 0) : GetUserDefaultLCID();
+	if (!now && name)
+		now = wcstoul(name, NULL, 10);
+	SysFreeString(name);
+	if (!now || !IsValidLocale(now, LCID_SUPPORTED) || !SetThreadLocale(now))
+		return vbs_raise(c->failure, 447, NULL);
+	c->en->locale = now;
+	return set_long(c, before);
+}
+
+static BOOL fn_loadpicture(builtin_call *c)
+{
+	BSTR path = NULL;
+	IDispatch *picture = NULL;
+	if (given(c, 0) && !text_arg(c, 0, &path))
+		return FALSE;
+	const HRESULT hr = path && SysStringLen(path) ? OleLoadPicturePath(path, NULL, 0, 0, &IID_IDispatch, (void **)&picture) :
+		OleCreatePictureIndirect(NULL, &IID_IDispatch, TRUE, (void **)&picture);
+	SysFreeString(path);
+	if (FAILED(hr))
+		return vbs_raise(c->failure, 481, NULL);
+	V_VT(c->result) = VT_DISPATCH;
+	V_DISPATCH(c->result) = picture;
+	return TRUE;
 }
 
 /* Constants that read as functions with no arguments. */
@@ -1411,6 +1747,7 @@ static const named_constant constants[] = {
 	{ L"vbRetryCancel", 5 }, { L"vbCritical", 16 }, { L"vbQuestion", 32 }, { L"vbExclamation", 48 }, { L"vbInformation", 64 },
 	{ L"vbDefaultButton1", 0 }, { L"vbDefaultButton2", 256 }, { L"vbDefaultButton3", 512 }, { L"vbDefaultButton4", 768 },
 	{ L"vbApplicationModal", 0 }, { L"vbSystemModal", 4096 },
+	{ L"vbMsgBoxHelpButton", 0x4000 }, { L"vbMsgBoxSetForeground", 0x10000 }, { L"vbMsgBoxRight", 0x80000 }, { L"vbMsgBoxRtlReading", 0x100000 },
 	{ L"vbOK", 1 }, { L"vbCancel", 2 }, { L"vbAbort", 3 }, { L"vbRetry", 4 }, { L"vbIgnore", 5 }, { L"vbYes", 6 }, { L"vbNo", 7 },
 	{ L"vbUseDefault", -2 }, { L"vbTrue", -1 }, { L"vbFalse", 0 }, { L"vbObjectError", (LONG)0x80040000 },
 	{ L"vbBlack", 0 }, { L"vbRed", 0xff }, { L"vbGreen", 0xff00 }, { L"vbYellow", 0xffff }, { L"vbBlue", 0xff0000 },
@@ -1430,8 +1767,8 @@ static const builtin builtins[] = {
 	{ L"InStr", 2, 4, fn_instr }, { L"InStrRev", 2, 4, fn_instrrev }, { L"LCase", 1, 1, fn_lcase }, { L"UCase", 1, 1, fn_ucase },
 	{ L"Trim", 1, 1, fn_trim }, { L"LTrim", 1, 1, fn_ltrim }, { L"RTrim", 1, 1, fn_rtrim }, { L"Space", 1, 1, fn_space },
 	{ L"String", 2, 2, fn_string }, { L"StrReverse", 1, 1, fn_strreverse }, { L"StrComp", 2, 3, fn_strcomp },
-	{ L"Replace", 3, 6, fn_replace }, { L"Asc", 1, 1, fn_ascb }, { L"AscB", 1, 1, fn_ascb }, { L"AscW", 1, 1, fn_ascw },
-	{ L"Chr", 1, 1, fn_chrb }, { L"ChrB", 1, 1, fn_chrb }, { L"ChrW", 1, 1, fn_chrw },
+	{ L"Replace", 3, 6, fn_replace }, { L"Asc", 1, 1, fn_asca }, { L"AscB", 1, 1, fn_ascb }, { L"AscW", 1, 1, fn_ascw },
+	{ L"Chr", 1, 1, fn_chra }, { L"ChrB", 1, 1, fn_chrb }, { L"ChrW", 1, 1, fn_chrw },
 	{ L"Array", 0, ANY, fn_array }, { L"UBound", 1, 2, fn_ubound }, { L"LBound", 1, 2, fn_lbound }, { L"Split", 1, 4, fn_split },
 	{ L"Join", 1, 2, fn_join }, { L"Filter", 2, 4, fn_filter },
 	{ L"CStr", 1, 1, fn_cstr }, { L"CInt", 1, 1, fn_cint }, { L"CLng", 1, 1, fn_clng }, { L"CDbl", 1, 1, fn_cdbl },
@@ -1455,7 +1792,10 @@ static const builtin builtins[] = {
 	{ L"Eval", 1, 1, fn_eval }, { L"Execute", 1, 1, fn_execute }, { L"ExecuteGlobal", 1, 1, fn_execute },
 	{ L"ScriptEngine", 0, 0, fn_scriptengine }, { L"ScriptEngineMajorVersion", 0, 0, fn_major },
 	{ L"ScriptEngineMinorVersion", 0, 0, fn_minor }, { L"ScriptEngineBuildVersion", 0, 0, fn_build }, { L"RGB", 3, 3, fn_rgb },
-	{ L"MsgBox", 1, 5, fn_msgbox },
+	{ L"MsgBox", 1, 5, fn_msgbox }, { L"InputBox", 1, 7, fn_inputbox }, { L"LoadPicture", 0, 1, fn_loadpicture },
+	{ L"LenB", 1, 1, fn_lenb }, { L"LeftB", 2, 2, fn_leftb }, { L"RightB", 2, 2, fn_rightb }, { L"MidB", 2, 3, fn_midb },
+	{ L"InStrB", 2, 4, fn_instrb }, { L"Escape", 1, 1, fn_escape }, { L"Unescape", 1, 1, fn_unescape },
+	{ L"GetLocale", 0, 0, fn_getlocale }, { L"SetLocale", 1, 1, fn_setlocale },
 	{ L"vbCrLf", 0, 0, fn_vbcrlf }, { L"vbNewLine", 0, 0, fn_vbcrlf }, { L"vbCr", 0, 0, fn_vbcr }, { L"vbLf", 0, 0, fn_vblf },
 	{ L"vbTab", 0, 0, fn_vbtab }, { L"vbNullChar", 0, 0, fn_vbnullchar }, { L"vbNullString", 0, 0, fn_vbnullstring },
 	{ L"vbFormFeed", 0, 0, fn_vbformfeed }, { L"vbVerticalTab", 0, 0, fn_vbverticaltab },

@@ -391,8 +391,14 @@ void register_shlwapi_api(ApiRegistry &registry, KernelContext &context)
 			if ((flags & 0x02000000U) && (url[at] == u'?' || url[at] == u'#'))
 				rest = true;
 			if (!rest && url[at] == u'%' && at + 2 < url.size() + 0 && digit(url[at + 1]) >= 0 && digit(url[at + 2]) >= 0) {
-				result.push_back(char16_t(digit(url[at + 1]) * 16 + digit(url[at + 2])));
-				at += 2;
+				// With URL_UNESCAPE_AS_UTF8 a run of escapes holds the bytes of UTF-8.
+				std::string bytes;
+				do {
+					bytes.push_back(char(digit(url[at + 1]) * 16 + digit(url[at + 2])));
+					at += 3;
+				} while ((flags & 0x00040000U) && at + 2 < url.size() && url[at] == u'%' && digit(url[at + 1]) >= 0 && digit(url[at + 2]) >= 0);
+				--at;
+				result += (flags & 0x00040000U) ? from_utf8(bytes) : widen_ascii(bytes);
 			} else {
 				result.push_back(url[at]);
 			}
@@ -651,6 +657,9 @@ void register_shlwapi_api(ApiRegistry &registry, KernelContext &context)
 				path = host_end == std::u16string::npos ? base.size() : host_end;
 				if (base.compare(0, 8, u"file:///") == 0)
 					path = base.find_first_of(u"/\\", 8) == std::u16string::npos ? base.size() : base.find_first_of(u"/\\", 8);
+			} else if (const size_t inside = base.find(u"::"); base.starts_with(u"mk:") && inside != std::u16string::npos) {
+				// The root of a page in a help file comes after the file's own path.
+				path = inside + 2;
 			}
 			if (relative.empty())
 				joined = base;
@@ -776,26 +785,42 @@ void register_shlwapi_api(ApiRegistry &registry, KernelContext &context)
 			call.ret(0x80070057U);
 			return;
 		}
-		std::u16string rest = unescape(url.substr(5), 0);
+		// Only slashes written as such part the names: an escaped one stays a slash of its name.
+		std::u16string rest = url.substr(5);
 		for (auto &character : rest)
 			if (character == u'/')
 				character = u'\\';
-		size_t slashes = 0;
-		while (slashes < rest.size() && rest[slashes] == u'\\')
-			++slashes;
-		const auto body = rest.substr(slashes);
-		const bool drive = body.size() >= 2 && (body[1] == u':' || body[1] == u'|');
+		const auto drive_at = [&rest](size_t at) {
+			return at + 1 < rest.size() && ((rest[at] | 32) >= u'a' && (rest[at] | 32) <= u'z') && (rest[at + 1] == u':' || rest[at + 1] == u'|');
+		};
+		const size_t slashes = std::min(rest.find_first_not_of(u'\\'), rest.size());
 		std::u16string path;
-		if (drive) {
-			path = body;
+		// Two and four slashes stand before what was a path from the start, which nothing escaped.
+		bool escaped = true;
+		if (slashes <= 4 && drive_at(slashes)) {
+			path = rest.substr(slashes);
 			path[1] = u':';
-		} else if (slashes == 2 && body.compare(0, 10, u"localhost\\") == 0) {
-			path = body.substr(10);
-		} else if (slashes >= 2) {
-			path = u"\\\\" + body;
+			escaped = slashes != 2 && slashes != 4;
+		} else if (slashes == 2) {
+			const size_t end = std::min(rest.find(u'\\', 2), rest.size());
+			std::u16string host = rest.substr(2, end - 2);
+			for (auto &character : host)
+				if (character >= u'A' && character <= u'Z')
+					character = char16_t(character + 32);
+			const bool drive = drive_at(end + 1);
+			path = rest.substr(end + (end < rest.size() && drive));
+			if (host != u"localhost" || end == rest.size())
+				path = rest.substr(0, end) + path;
+			else if (drive)
+				path[1] = u':';
+		} else if (slashes >= 4) {
+			path = rest.substr(slashes - 2);
+			escaped = slashes != 4;
 		} else {
-			path = rest;
+			path = rest.substr(slashes ? slashes - 1 : 0);
 		}
+		if (escaped)
+			path = unescape(path, 0);
 		put_url(call, wide, call[1], call[2], path);
 	};
 	// The file URL of a path: "C:\\dir\\a b" is "file:///C:/dir/a%20b" and "\\\\server\\share" is "file://server/share", with spaces,
@@ -945,6 +970,30 @@ void register_shlwapi_api(ApiRegistry &registry, KernelContext &context)
 		call.ret(0);
 	};
 	registry.add("PathCchCombine", 4, [path_cch_combine](ApiCall &call) { path_cch_combine(call, false); });
+	// PathAllocCombine joins the same way into memory the caller frees with LocalFree. Its flag PATHCCH_ALLOW_LONG_PATHS lets the result
+	// pass MAX_PATH.
+	registry.add("PathAllocCombine", 4, [&context](ApiCall &call) {
+		if (call[3])
+			call.store_pointer(call[3], 0);
+		if (!call[3] || (!call[0] && !call[1])) {
+			call.ret(0x80070057U);
+			return;
+		}
+		const auto directory = call[0] ? call.wide(call[0], 32768) : std::u16string(), file = call[1] ? call.wide(call[1], 32768) : std::u16string();
+		const auto result = canonical(absolute(file) && !(separator(file[0]) && !is_unc_root(file)) ? file : join(directory, file));
+		if (result.size() >= (call.u32(2) & 1 ? 32768U : max_path)) {
+			call.ret(0x800700ceU);
+			return;
+		}
+		const auto copy = context.allocator.allocate((result.size() + 1) * 2, false);
+		if (!copy) {
+			call.ret(0x8007000eU);
+			return;
+		}
+		call.put_wide(copy, result, result.size() + 1);
+		call.store_pointer(call[3], copy);
+		call.ret(0);
+	});
 	registry.add("PathCchCombineEx", 5, [path_cch_combine](ApiCall &call) { path_cch_combine(call, true); });
 	registry.add("PathCchAppend", 3, [](ApiCall &call) {
 		if (!call[0] || !call[1] || call[1] > 32768 || !call[2]) {
@@ -1010,6 +1059,42 @@ void register_shlwapi_api(ApiRegistry &registry, KernelContext &context)
 		call.ret(0);
 	});
 	registry.add("PathCchCanonicalizeEx", 4, path_cch_canonicalize);
+	// One backslash at the end is put there or taken away; the root keeps its own. S_FALSE says the path was already so. The Ex forms
+	// also tell where the path then ends and how much of the buffer is left, its terminator included.
+	const auto path_cch_backslash = [](ApiCall &call, bool add, bool extended) {
+		if (!call[0] || !call[1] || call[1] > 32768) {
+			call.ret(0x80070057U);
+			return;
+		}
+		auto path = call.wide(call[0], size_t(call[1]));
+		if (path.size() >= call[1]) {
+			call.ret(0x80070057U);
+			return;
+		}
+		uint32_t status = 1;
+		if (add && (path.empty() || !separator(path.back()))) {
+			if (path.size() + 1 >= call[1]) {
+				call.ret(0x8007007aU);
+				return;
+			}
+			path.push_back(u'\\');
+			status = 0;
+		} else if (!add && path.size() > root_length(path) && separator(path.back())) {
+			path.pop_back();
+			status = 0;
+		}
+		if (!status)
+			call.put_wide(call[0], path, call[1]);
+		if (extended && call[2])
+			call.store_pointer(call[2], call[0] + path.size() * 2);
+		if (extended && call[3])
+			call.store_pointer(call[3], call[1] - path.size());
+		call.ret(status);
+	};
+	registry.add("PathCchAddBackslash", 2, [path_cch_backslash](ApiCall &call) { path_cch_backslash(call, true, false); });
+	registry.add("PathCchAddBackslashEx", 4, [path_cch_backslash](ApiCall &call) { path_cch_backslash(call, true, true); });
+	registry.add("PathCchRemoveBackslash", 2, [path_cch_backslash](ApiCall &call) { path_cch_backslash(call, false, false); });
+	registry.add("PathCchRemoveBackslashEx", 4, [path_cch_backslash](ApiCall &call) { path_cch_backslash(call, false, true); });
 	// The extension functions work on the path inside the buffer: its end must lie within the size given, at most PATHCCH_MAX_CCH.
 	const auto path_in_buffer = [](ApiCall &call) -> std::optional<std::u16string> {
 		if (!call[0] || !call[1] || call[1] > 32768)
@@ -1529,7 +1614,6 @@ void register_shlwapi_api(ApiRegistry &registry, KernelContext &context)
 			value += amount * 240 / 1000;
 		call.ret(hls_to_rgb(hue, std::clamp(value, 0, 240), saturation));
 	});
-	registry.add("AssocQueryStringW", 6, [](ApiCall &call) { call.ret(0x80070483U); });
 
 	// The ANSI forms of the path and string functions run their wide forms: each string the program gives is widened from its code page
 	// into guest memory, the wide form runs on those copies, and what it wrote is narrowed back into the program's buffers. A pointer it

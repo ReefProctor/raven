@@ -26,6 +26,11 @@ void record_key(std::array<uint8_t,256> &state,uint32_t code,uint64_t lparam,boo
 
 namespace paint { struct Canvas; }
 
+// The time that messages carry, in milliseconds.
+inline uint32_t message_time()
+{
+	return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
 
 class NativeWindows {
 public:
@@ -579,6 +584,39 @@ private:
 	uint32_t default_layout=0,rotation_preferences=0;
 	void register_ansi_api(ApiRegistry &registry);
 	void register_theme_api(ApiRegistry &registry);
+	void register_composition_api(ApiRegistry &registry);
+	// The input methods of the host (composition.cpp). What one composed for a window waits here for TranslateMessage of the VK_PROCESSKEY
+	// that announces it; imm32.dll, which lives in the guest, then turns it into messages with `translate`, and does what DefWindowProc
+	// does with the messages of input methods with `fallback`.
+	struct Composed {
+		uint64_t window=0;
+		uint32_t number=0;
+		std::u16string committed,preedit;
+		int32_t cursor_begin=-1,cursor_end=-1;
+	};
+	struct TextInput {
+		uint64_t translate=0,fallback=0;
+		uint32_t number=0;
+		std::deque<Composed> waiting;
+		// The window whose text is being composed.
+		uint64_t composing=0;
+		// The input context the program gave a window, 0 for none; the others have the default one of their thread.
+		std::map<uint64_t,uint64_t> contexts;
+		// Where the program put the text it composes, in client coordinates.
+		std::map<uint64_t,std::array<int32_t,4>> places;
+		std::set<uint32_t> disabled_threads;
+		// The contexts whose input method is closed, by handle, or by thread for the default ones.
+		std::set<uint64_t> closed;
+		std::optional<TextPlace> told;
+	} text_input;
+	bool takes_composition(uint64_t window) const;
+	void tell_text_place(bool restart=false);
+	void receive_composition(const DesktopEvent &event);
+	void translate_composition(const Message &key);
+	// The focus moves: the text being composed for the window it leaves is settled there, and both windows hear of their contexts.
+	void move_input_context(uint64_t previous,uint64_t next);
+	void forget_input_context(uint64_t window);
+	static bool composition_message(uint32_t message) { return (message>=0x10d && message<=0x10f) || (message>=0x281 && message<=0x291); }
 	// Visual styles: on unless RAVEN_THEME=classic; the open theme handles with their class, those drawn with the dark palette, the
 	// theme each window opened last, the windows SetWindowTheme took out of the styles, those it gave a dark variant and those it gave
 	// any application name; the windows a program allowed dark mode and the app mode it prefers (0 default, 1 allow dark, 2 force dark,
@@ -695,6 +733,8 @@ private:
 	// reports waiting to be read by GetRawInputData under their handle values. Movement is the change of the host pointer position.
 	struct RawMouse { bool registered=false,no_legacy=false,relative=false; uint64_t target=0; bool have_position=false; int64_t x=0,y=0; };
 	RawMouse raw_mouse;
+	// SetDoubleClickTime, in milliseconds.
+	uint32_t double_click_time=500;
 	// Raw keyboard input: the window that receives WM_INPUT and whether the ordinary key messages are left out (RIDEV_NOLEGACY). The keys
 	// still reach GetAsyncKeyState and GetKeyState.
 	struct RawKeyboard { bool registered=false,no_legacy=false; uint64_t target=0; };
@@ -732,6 +772,9 @@ private:
 	// Every key and button still down goes up, as the program no longer has the keyboard.
 	void direct_input_release();
 	uint64_t current_cursor=desktop_stock_cursor;
+	// The last cursor of the program that was shown and its picture, which stays while system cursors take turns with it.
+	uint64_t pictured_cursor=0;
+	std::shared_ptr<const CursorPicture> cursor_picture;
 	// Mouse capture and timers belong to the initial guest thread's input state.
 	uint64_t capture=0;
 	struct Timer { uint64_t window,id,procedure; uint32_t interval; std::chrono::steady_clock::time_point due; bool system=false; uint32_t thread=0; };
@@ -750,6 +793,8 @@ private:
 	void parent_notify(uint64_t window,uint32_t message);
 	void discard_tree(uint64_t window);
 	void reject_tree(uint64_t window);
+	// WM_PRINT with PRF_CHILDREN: each visible child draws itself where it lies in its parent, and no further.
+	void print_children(uint64_t parent,uint64_t context,uint64_t flags);
 	uint64_t pointer_child(uint64_t window,int32_t x,int32_t y);
 	void present(uint64_t window, bool force = false);
 	void release_surface(uint64_t window);

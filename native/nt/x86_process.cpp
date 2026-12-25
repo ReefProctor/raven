@@ -1,4 +1,5 @@
 #include "providers.h"
+#include "absent_imports.h"
 #include "desktop_lock.h"
 #include "handle_channel.h"
 #include "object_api.h"
@@ -36,6 +37,7 @@
 #include "x86_dsound.h"
 #include "x86_thread_api.h"
 #include "exceptions.h"
+#include "processor_exception.h"
 
 #include <unistd.h>
 #include <algorithm>
@@ -494,15 +496,32 @@ NativeResult run_native_process_x86(ModuleSet &modules, PEModule &entry,
 	// The guest components that implement part of a system library, which receive those calls directly as for 64-bit programs. A component
 	// that serves one library alone also gives it the names only it has.
 	struct Rule { const char *library, *component, *prefix; bool names = false; };
-	static constexpr Rule rules[] = {{"user32.dll", "raven-user32.dll", "raven-user32."}, {"gdi32.dll", "raven-user32.dll", "raven-user32."},
+	static constexpr Rule rules[] = {{"user32.dll", "raven-user32.dll", "raven-user32."}, {"gdi32.dll", "raven-user32.dll", "raven-user32."}, {"imm32.dll", "raven-user32.dll", "raven-user32."},
 		{"comdlg32.dll", "raven-shell.dll", "raven-shell."},
-		{"ole32.dll", "raven-shell.dll", "raven-shell."}, {"shell32.dll", "raven-shell.dll", "raven-shell."}, {"msvcrt.dll", "ucrtbase.dll", "ucrtbase."}, {"shlwapi.dll", "raven-shell.dll", "raven-shell."}, {"setupapi.dll", "raven-setupapi.dll", "raven-setupapi."},
+		{"ole32.dll", "raven-shell.dll", "raven-shell."}, {"shell32.dll", "raven-shell.dll", "raven-shell."}, {"msvcrt.dll", "ucrtbase.dll", "ucrtbase."}, {"shlwapi.dll", "raven-shell.dll", "raven-shell."}, {"shcore.dll", "raven-shell.dll", "raven-shell."},
+		{"setupapi.dll", "raven-setupapi.dll", "raven-setupapi."},
 		{"ole32.dll", "raven-storage.dll", "raven-storage."}, {"combase.dll", "raven-shell.dll", "raven-shell."}, {"runtimeobject.dll", "raven-shell.dll", "raven-shell."},
 		{"api-ms-win-core-winrt-l1-1-0.dll", "raven-shell.dll", "raven-shell."}, {"winmm.dll", "raven-winmm.dll", "raven-winmm."},
 		{"msacm32.dll", "raven-msacm32.dll", "raven-msacm32."}, {"crypt32.dll", "raven-crypt32.dll", "raven-crypt32."},
 		{"ntdll.dll", "raven-rtl32.dll", "raven-rtl32.", true},
 		{"ntdll.dll", "raven-ntdll.dll", "raven-ntdll.", true}, {"kernel32.dll", "raven-ntdll.dll", "raven-ntdll."},
 		{"kernelbase.dll", "raven-ntdll.dll", "raven-ntdll."}, {"advapi32.dll", "raven-ntdll.dll", "raven-ntdll."}};
+	// Whether anything knows a name the graph imports from a library. The binder gives the import of any other a function that raises the
+	// exception Windows raises for one that is not there.
+	const auto is_known = [&](const std::string &library, const std::string &name) {
+		if (!runtime_answers(library) || name.starts_with("Ordinal") || registry_words(name) != UINT32_MAX || desktop_arguments().contains(name) ||
+			system_export_words(library, name) != UINT32_MAX)
+			return true;
+		return std::any_of(std::begin(rules), std::end(rules), [&](const Rule &rule) {
+			const auto component = library == rule.library ? modules.all().find(rule.component) : modules.all().end();
+			if (component == modules.all().end())
+				return false;
+			const auto &exports = component->second->exports;
+			return std::any_of(exports.begin(), exports.end(), [&](const auto &symbol) {
+				return std::find(symbol.names.begin(), symbol.names.end(), name) != symbol.names.end();
+			});
+		});
+	};
 	// A library's own list of names together with the ones the graph imports from it.
 	const auto with_imports = [&](const std::string &library, std::span<const std::string_view> own) {
 		std::vector<std::string_view> merged(own.begin(), own.end());
@@ -513,7 +532,8 @@ NativeResult run_native_process_x86(ModuleSet &modules, PEModule &entry,
 			merged.insert(merged.end(), std::begin(kernelbase_only), std::end(kernelbase_only));
 		if (const auto found = imported_names.find(library); found != imported_names.end())
 			for (const auto &name : found->second)
-				merged.push_back(name);
+				if (is_known(library, name))
+					merged.push_back(name);
 		// So does every name the guest component that serves it alone has, such as the helpers only the 32-bit ntdll exports.
 		for (const auto &rule : rules)
 			if (rule.names && library == rule.library)
@@ -904,6 +924,7 @@ NativeResult run_native_process_x86(ModuleSet &modules, PEModule &entry,
 	const size_t commit_limit=(std::getenv("RAVEN_COMMIT_LIMIT_MB") ? size_t(std::strtoull(std::getenv("RAVEN_COMMIT_LIMIT_MB"),nullptr,10)) : size_t(512))*1024*1024;
 	NativeMemory memory(process,environment,commit_limit);
 	register_images(memory, modules);
+	place_absent_imports(modules, process, memory);
 	// The windows and the Vulkan bridge outlive the threads, as a 64-bit program's do: a thread still inside a window or a driver call when
 	// the program ends is torn down before what it was using.
 	DesktopObjects desktop_objects;
@@ -941,6 +962,7 @@ NativeResult run_native_process_x86(ModuleSet &modules, PEModule &entry,
 		[&](uint64_t address, std::span<const uint64_t> arguments) { return call_guest(address, arguments); });
 	library_loader.set_tls(&static_tls);
 	library_loader.set_mapped([&memory](PEModule &module) { register_image(memory, module); });
+	library_loader.set_bound([&] { place_absent_imports(modules, process, memory); });
 	// The libraries that have started and not yet been told their process is done with them: only these hear about threads.
 	std::set<const PEModule *> started_modules;
 	library_loader.set_unmapped([&memory, &started_modules](PEModule &module) {
@@ -1101,8 +1123,14 @@ NativeResult run_native_process_x86(ModuleSet &modules, PEModule &entry,
 	};
 	std::unordered_map<uint32_t, FaultLoop> fault_loops;
 	const auto dispatch_fault = [&](const NativeResult &fault) {
-		if (fault.signal != SIGSEGV && fault.signal != SIGBUS && fault.signal != SIGFPE && fault.signal != SIGILL && fault.signal != SIGTRAP)
+		if (fault.fault.kind == FaultKind::none)
 			return false;
+		const auto raised = processor_exception(fault.fault, false, [&memory](uint64_t address) { return memory.take_guard(address); });
+		// A fast fail ends the process at once: no handler hears of it.
+		if (fault.fault.kind == FaultKind::fast_fail) {
+			std::fprintf(stderr, "raven: fast fail %u at %llx\n", fault.fault.fast_fail_code, (unsigned long long)fault.fault.instruction);
+			throw ProcessExit{raised.status, fault.fault.instruction, true};
+		}
 		const auto component = modules.all().find("ucrtbase.dll");
 		if (component == modules.all().end())
 			return false;
@@ -1114,7 +1142,6 @@ NativeResult run_native_process_x86(ModuleSet &modules, PEModule &entry,
 			return false;
 		auto native = process.context();
 		const auto &r = native.registers;
-		const auto raised = processor_exception(process, fault, uint32_t(r.rip), &memory);
 		const uint32_t status = raised.status, address = uint32_t(raised.address);
 		const auto &parameters = raised.parameters;
 		auto &loop = fault_loops[guest_threads.current_id()];
@@ -1572,6 +1599,7 @@ NativeResult run_native_process_x86(ModuleSet &modules, PEModule &entry,
 	// Another process's message wakes a waiting thread when it lands, not at its next look.
 	set_foreign_nudge(guest_threads.remote_nudge());
 	kernel.module_named = [&module_api](uint64_t address, bool wide) { return module_api.module_handle(address, wide); };
+	kernel.reference_module = [&library_loader](uint64_t base, bool pin) { library_loader.reference(base, pin); };
 	windows.set_idle_sources([&guest_threads](std::chrono::steady_clock::time_point limit) { return guest_threads.idle_until(limit); },
 		[&guest_threads](std::vector<pollfd> &descriptors) { guest_threads.idle_descriptors(descriptors); }, [&guest_threads] { guest_threads.drain_wake(); });
 	register_file_api(shared_api, kernel);
@@ -1587,14 +1615,16 @@ NativeResult run_native_process_x86(ModuleSet &modules, PEModule &entry,
 	register_performance_api(shared_api, kernel);
 	register_dns_api(shared_api, kernel);
 	register_network_accounts_api(shared_api, kernel);
+	register_directory_service_api(shared_api, kernel);
 	register_logon_api(shared_api, kernel);
 	register_absent_services_api(shared_api);
 	register_device_tree_api(shared_api);
 	register_computer_settings_api(shared_api, kernel);
-	register_image_directory_api(shared_api);
+	register_image_directory_api(shared_api, kernel);
 	register_shlwapi_settings_api(shared_api);
 	register_shlwapi_path_api(shared_api, kernel);
 	register_service_api(shared_api, kernel, registry);
+	register_httpapi(shared_api, kernel, registry);
 	register_shell_api(shared_api, kernel, registry);
 	register_shlwapi_api(shared_api, kernel);
 	register_platform_api(shared_api, kernel, registry);
@@ -1617,17 +1647,21 @@ NativeResult run_native_process_x86(ModuleSet &modules, PEModule &entry,
 	register_wininet_api(shared_api, kernel);
 #endif
 	register_host_api(shared_api, kernel);
+	register_opencl_api(shared_api, kernel);
 	register_network_api(shared_api, kernel);
 	register_endpoint_api(shared_api, kernel);
 	register_route_api(shared_api, kernel);
 	register_winsock_lookup_api(shared_api, kernel);
 	register_winsock_catalog_api(shared_api);
+	kernel.locale_settings = std::make_shared<LocaleSettings>(registry);
+	register_locale_api(shared_api, kernel);
 	register_locale_format_api(shared_api, kernel);
 	register_resource_list_api(shared_api, kernel);
 	register_kernel_calls_api(shared_api, kernel);
 	NativeObjectAPI::register_handles(shared_api, kernel.objects);
 	register_credential_api(shared_api, kernel);
 	register_pipe_api(shared_api, kernel);
+	register_mailslot_api(shared_api, kernel);
 	register_job_api(shared_api, kernel);
 	register_crypt32_api(shared_api, kernel, registry);
 	register_bcrypt_api(shared_api, kernel);
@@ -1639,6 +1673,7 @@ NativeResult run_native_process_x86(ModuleSet &modules, PEModule &entry,
 	register_audio_service(shared_api, kernel);
 	register_wma_service(shared_api);
 	register_media_service(shared_api, kernel);
+	register_media_maker_service(shared_api, kernel);
 	// A 32-bit program runs under WOW64 on the 64-bit system Raven presents, its System32 being SysWOW64 until it switches redirection
 	// off. The value it keeps for the switch back is 1 when redirection was on.
 	shared_api.add("Wow64DisableWow64FsRedirection", 1, [&paths](ApiCall &call) {

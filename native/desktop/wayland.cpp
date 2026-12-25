@@ -1,4 +1,6 @@
 #include "wayland.h"
+#include "wayland_cursor.h"
+#include "wayland_text_input.h"
 #include "xdg-shell-client-protocol.h"
 #include "relative-pointer-unstable-v1-client-protocol.h"
 #include "pointer-constraints-unstable-v1-client-protocol.h"
@@ -165,9 +167,17 @@ struct WaylandPresentation::State {
 #endif
 	// The cursor the program shows and the serial of the pointer's arrival on one of its surfaces, which setting the cursor quotes.
 	uint32_t cursor=32512,enter_serial=0;
+	// The picture of a cursor of the program, and what shows it once there was one.
+	std::shared_ptr<const CursorPicture> cursor_picture;
+	std::unique_ptr<WaylandCursor> picture_cursor;
 	bool pointer_inside=false;
 	uint64_t pointer_window=0;
 	uint64_t keyboard_window=0;
+	std::optional<WaylandTextInput> text_input{std::in_place,[this](TextComposition composition) {
+		DesktopEvent event{keyboard_window,0,0,0,DesktopEventKind::composition};
+		event.composition=std::make_shared<TextComposition>(std::move(composition));
+		keyboard_event(std::move(event));
+	}};
 	int32_t pointer_x=0,pointer_y=0;
 	bool input_failed=false;
 	// Serial of the newest input event, and of the newest button or key press: a compositor grants a popup grab only for a press.
@@ -244,6 +254,8 @@ struct WaylandPresentation::State {
 	std::set<uint64_t> translucent;
 
 	~State() {
+		picture_cursor.reset();
+		text_input.reset();
 		release_constraint();
 		if (relative) zwp_relative_pointer_v1_destroy(relative);
 		if (relative_manager) zwp_relative_pointer_manager_v1_destroy(relative_manager);
@@ -331,6 +343,12 @@ struct WaylandPresentation::State {
 
 	void show_cursor() {
 		if (!pointer || !pointer_inside) return;
+		if (cursor_picture) {
+			if (!picture_cursor) picture_cursor=std::make_unique<WaylandCursor>(display,compositor,shm);
+			picture_cursor->show(pointer,enter_serial,cursor_picture);
+			return;
+		}
+		if (picture_cursor) picture_cursor->release();
 		if (!cursor) wl_pointer_set_cursor(pointer,enter_serial,nullptr,0,0);
 #ifdef RAVEN_WAYLAND_CURSOR_SHAPE
 		else if (shape_device) wp_cursor_shape_device_v1_set_shape(shape_device,enter_serial,cursor_shape(cursor));
@@ -406,6 +424,7 @@ struct WaylandPresentation::State {
 				};
 				value.leave=[](void *data,wl_pointer *,uint32_t,wl_surface *) {
 					auto &state=*static_cast<State *>(data); state.pointer_window=0; state.pointer_inside=false;
+					if (state.picture_cursor) state.picture_cursor->release();
 					state.pointer_event(DesktopEventKind::pointer_leave);
 				};
 				value.motion=[](void *data,wl_pointer *,uint32_t,wl_fixed_t x,wl_fixed_t y) {
@@ -457,6 +476,7 @@ struct WaylandPresentation::State {
 #ifdef RAVEN_WAYLAND_CURSOR_SHAPE
 			if (state.shape_device) { wp_cursor_shape_device_v1_destroy(state.shape_device); state.shape_device=nullptr; }
 #endif
+			if (state.picture_cursor) state.picture_cursor->release();
 			wl_pointer_destroy(state.pointer); state.pointer=nullptr; state.pointer_window=0; state.pointer_inside=false;
 		}
 		if ((flags & WL_SEAT_CAPABILITY_KEYBOARD) && !state.keyboard) {
@@ -677,6 +697,7 @@ struct WaylandPresentation::State {
 			static const wl_seat_listener listener{capabilities,[](void *,wl_seat *,const char *) {}};
 			wl_seat_add_listener(state.seat,&listener,&state);
 			state.make_data_device();
+			state.text_input->use_seat(state.seat);
 		}
 		else if (!std::strcmp(interface,"wl_data_device_manager")) {
 			state.data_manager=static_cast<wl_data_device_manager *>(wl_registry_bind(registry,name,&wl_data_device_manager_interface,std::min(version,3U)));
@@ -696,6 +717,7 @@ struct WaylandPresentation::State {
 			state.watch_cursor_shape();
 		}
 #endif
+		else if (!std::strcmp(interface,"zwp_text_input_manager_v3")) state.text_input->bind(registry,name);
 		else if (!std::strcmp(interface,"zwp_pointer_constraints_v1"))
 			state.constraints=static_cast<zwp_pointer_constraints_v1 *>(wl_registry_bind(registry,name,&zwp_pointer_constraints_v1_interface,1));
 		else if (!std::strcmp(interface,"xdg_wm_base")) {
@@ -1402,9 +1424,10 @@ DesktopPresentation WaylandPresentation::callbacks()
 	[this]() -> void * { state->connect(); return state->display; },
 	[this] { state->connect(); return state->screen_size(); },
 	[this](uint64_t handle,bool maximized) { state->maximize(handle,maximized); },
-	[this](uint32_t shape) {
-		if (state->cursor==shape) return;
+	[this](uint32_t shape,std::shared_ptr<const CursorPicture> picture) {
+		if (state->cursor==shape && state->cursor_picture==picture) return;
 		state->cursor=shape;
+		state->cursor_picture=std::move(picture);
 		state->show_cursor();
 	},
 	[this](uint64_t handle,uint64_t window,int32_t x,int32_t y,uint32_t width,uint32_t height,std::span<const uint8_t> pixels,size_t stride) {
@@ -1414,6 +1437,10 @@ DesktopPresentation WaylandPresentation::callbacks()
 	result.embed=[this](uint64_t handle,uint64_t host) { state->embed(handle,host); };
 	result.full_screen=[this](uint64_t handle,bool wanted) { state->full_screen(handle,wanted); };
 	result.quiet=[this] { return state->quiet(); };
+	result.text_input=[this](const std::optional<TextPlace> &place,bool restart) {
+		state->text_input->place(place ? std::optional(place->area) : std::nullopt,restart);
+		if (state->display) wl_display_flush(state->display);
+	};
 	result.minimize=[this](uint64_t handle) { state->minimize(handle); };
 	result.changed_within=[this](uint64_t handle,std::array<int32_t,4> area) { state->within[handle]=area; };
 	result.shown_within=[this](uint64_t handle,std::array<int32_t,4> area) { state->on_screen[handle]=area; };

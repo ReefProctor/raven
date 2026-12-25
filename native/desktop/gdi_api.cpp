@@ -186,6 +186,17 @@ public:
 		deliver(done);
 		return true;
 	}
+	// Drops what was written of the job under way.
+	bool abandon(uint64_t handle)
+	{
+		std::lock_guard guard(lock);
+		const auto found = table.find(handle);
+		if (found == table.end())
+			return false;
+		found->second.bytes.clear();
+		found->second.job = 0;
+		return true;
+	}
 	bool close(uint64_t handle)
 	{
 		Open done;
@@ -1941,12 +1952,18 @@ void NativeDesktop::register_gdi_api(ApiRegistry &registry)
 			return call.fail(6, 0);
 		call.ret(1);
 	});
-	registry.add("GdiGetCodePage", 1, [](ApiCall &call) { call.ret(1252); });
+	registry.add("AbortPrinter", 1, [](ApiCall &call) {
+		if (!printer_jobs().abandon(call[0]))
+			return call.fail(6, 0);
+		call.ret(1);
+	});
+	registry.add("GdiGetCodePage", 1, [](ApiCall &call) { call.ret(system_ansi_page()); });
 }
 
 
 void NativeDesktop::register_image_api(ApiRegistry &registry)
 {
+	register_cursors(registry);
 	// CreateIconFromResource(bits, size, icon, version): the image at its own size.
 	registry.add("CreateIconFromResource", 4, [this](ApiCall &call) {
 		const uint64_t words[] = {call[0], call[1], call[2], call[3], 0, 0, 0};
@@ -1962,21 +1979,8 @@ void NativeDesktop::register_image_api(ApiRegistry &registry)
 		}
 	};
 	// A persistent guest page for names and small buffers that must be passed to resource lookups.
-	const auto page = [this]() {
-		if (!scratch)
-			scratch = process.map_memory(8192, PROT_READ | PROT_WRITE);
-		return scratch + 4096;
-	};
-	// Resource names are integers or strings; an ANSI string is widened into the scratch page first.
-	const auto wide_name = [=, this](ApiCall &call, uint64_t name, bool ansi) -> uint64_t {
-		if (name < 0x10000 || !ansi)
-			return name;
-		const auto text = from_ansi(call.narrow(name, 512), 1252);
-		std::vector<uint8_t> bytes((text.size() + 1) * 2, 0);
-		std::memcpy(bytes.data(), text.data(), text.size() * 2);
-		call.write(page(), bytes);
-		return page();
-	};
+	const auto page = [this] { return scratch_pages() + 4096; };
+	const auto wide_name = [this](ApiCall &call, uint64_t name, bool ansi) { return resource_name(call, name, ansi); };
 	const auto make_bitmap = [this](const ApiCall &call, uint64_t info, uint64_t bits, bool keep_alpha) -> uint64_t {
 		const auto image = decode_dib(call, info, bits, 0);
 		const auto handle = allocate_bitmap(uint32_t(image.width), uint32_t(image.height), 32, false, true);
@@ -2010,7 +2014,7 @@ void NativeDesktop::register_image_api(ApiRegistry &registry)
 		return make_bitmap(call, view->address, dib_bits(call, view->address), keep_alpha);
 	};
 	const auto host_file = [=, this](const ApiCall &call, uint64_t name, bool ansi) -> std::vector<uint8_t> {
-		const auto path = ansi ? from_ansi(call.narrow(name, 1024), 1252) : call.wide(name, 1024);
+		const auto path = ansi ? from_ansi(call.narrow(name, 1024), system_ansi_page()) : call.wide(name, 1024);
 		if (!read_host_file)
 			throw uint32_t(2);
 		const auto bytes = read_host_file(path);
@@ -2019,14 +2023,13 @@ void NativeDesktop::register_image_api(ApiRegistry &registry)
 		return *bytes;
 	};
 	const auto icon_resource = [=, this](ApiCall &call, uint64_t instance, uint64_t name, uint32_t cx, uint32_t cy) -> uint64_t {
-		if (!scratch)
-			scratch = process.map_memory(8192, PROT_READ | PROT_WRITE);
-		const uint64_t forwarded[] = {instance, name, cx, cy, scratch};
+		const auto output = scratch_pages();
+		const uint64_t forwarded[] = {instance, name, cx, cy, output};
 		const auto status = load_icon(forwarded);
 		if (status) {
 			throw uint32_t((status & 0xffff0000U) == 0x80070000U ? status & 0xffffU : 1814);
 		}
-		return call.load<uint64_t>(scratch);
+		return call.load<uint64_t>(output);
 	};
 	// ICO file: directory of images, each a DIB (without file header) or PNG.
 	const auto icon_file = [=, this](const std::vector<uint8_t> &bytes, uint32_t cx, uint32_t cy) -> uint64_t {
@@ -2077,7 +2080,11 @@ void NativeDesktop::register_image_api(ApiRegistry &registry)
 				} else if (type == 1) {
 					call.ret(icon_file(bytes, cx, cy));
 				} else {
-					call.ret(desktop_stock_cursor);
+					const uint32_t usual = flags & 0x40 ? 32 : 0;
+					const auto handle = cursor_from_file(bytes, call.u32(3) ? call.u32(3) : usual, call.u32(4) ? call.u32(4) : usual, false);
+					if (!handle)
+						throw uint32_t(environment.last_error());
+					call.ret(handle);
 				}
 				return;
 			}
@@ -2086,11 +2093,14 @@ void NativeDesktop::register_image_api(ApiRegistry &registry)
 				call.ret(bitmap_resource(call, call[0], name, (flags & 0x2000) != 0));
 			else if (type == 1)
 				call.ret(icon_resource(call, call[0], name, cx, cy));
-			else if (call[0] == 0 && name >= 32512 && name < 32512 + desktop_stock_cursor_count)
-				call.ret(desktop_stock_cursor + (name - 32512));
-			else
-				// Module cursors are not rendered by the host; callers receive the arrow.
-				call.ret(desktop_stock_cursor);
+			else {
+				// Without a size, LR_DEFAULTSIZE asks for the system's and its absence for the picture's own.
+				const uint32_t usual = flags & 0x40 ? 32 : 0;
+				const auto handle = load_cursor(call[0], name, call.u32(3) ? call.u32(3) : usual, call.u32(4) ? call.u32(4) : usual, (flags & 0x8000) != 0);
+				if (!handle)
+					throw uint32_t(environment.last_error());
+				call.ret(handle);
+			}
 		});
 	};
 	registry.add("LoadImageW", 6, [=](ApiCall &call) { load_image(call, false); });
@@ -2131,12 +2141,6 @@ void NativeDesktop::register_image_api(ApiRegistry &registry)
 			call.ret(icon_resource(call, call[0], wide_name(call, call[1], true), uint32_t(display.width), uint32_t(display.height)));
 		});
 	});
-	registry.add("LoadCursorA", 2, [=, this](ApiCall &call) {
-		if (!call[0] && call[1] >= 32512 && call[1] < 32512 + desktop_stock_cursor_count)
-			call.ret(desktop_stock_cursor + (call[1] - 32512));
-		else
-			call.ret(desktop_stock_cursor);
-	});
 	registry.add("LoadStringA", 4, [=, this](ApiCall &call) {
 		guarded(call, 0, [&] {
 			const int32_t capacity = call.i32(3);
@@ -2151,7 +2155,7 @@ void NativeDesktop::register_image_api(ApiRegistry &registry)
 				return;
 			}
 			const auto text = call.wide(page(), size_t(capacity));
-			auto narrow = to_ansi(text, 1252);
+			auto narrow = to_ansi(text, system_ansi_page());
 			call.put_narrow(call[2], narrow, size_t(capacity));
 			call.ret(std::min<size_t>(narrow.size(), size_t(capacity) - 1));
 		});
@@ -2190,13 +2194,12 @@ void NativeDesktop::register_image_api(ApiRegistry &registry)
 				call.ret(handle);
 			} else {
 				const auto *icon = objects.icon(call[0]);
-				if (!icon && !(call[0] >= desktop_stock_cursor && call[0] < desktop_stock_cursor + desktop_stock_cursor_count))
+				if (!icon)
 					throw uint32_t(1402);
-				if (!icon) {
-					call.ret(call[0]);
-					return;
-				}
-				const auto handle = objects.add(*icon);
+				auto copy = *icon;
+				copy.shared = (call.u32(4) & 0x8000) != 0;
+				resize_icon(copy, call.u32(2) ? call.u32(2) : copy.image.color.width, call.u32(3) ? call.u32(3) : copy.image.color.height);
+				const auto handle = objects.add(std::move(copy));
 				if (!handle)
 					throw uint32_t(8);
 				call.ret(handle);

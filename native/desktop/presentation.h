@@ -1,8 +1,11 @@
 #pragma once
 
+#include "cursor_picture.h"
+
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -19,7 +22,22 @@ namespace raven {
 // pointer_relative: x and y carry the movement of the mouse itself, unaccelerated and not stopped by the screen edges.
 // resize: x and y carry the size the host gives the window, wparam 1 when the host shows it maximized.
 enum class DesktopEventKind { message, pointer_motion, pointer_button, keymap, modifiers, keyboard_focus, key, popup_done, resize, pointer_wheel,
-	pointer_relative, pointer_leave };
+	pointer_relative, pointer_leave, composition };
+
+// What an input method of the host composed since it last spoke, in UTF-8: the text it settled, then the text still being composed, with
+// the part of it that the cursor covers, in bytes; both are -1 while the cursor is hidden.
+struct TextComposition {
+	std::string committed,preedit;
+	int32_t cursor_begin=-1,cursor_end=-1;
+};
+
+// Where the program takes text: a host window, and the rectangle of its frame (left, top, right, bottom) that an input method keeps its
+// candidates off.
+struct TextPlace {
+	uint64_t window=0;
+	std::array<int32_t,4> area{};
+	bool operator==(const TextPlace &) const=default;
+};
 
 struct DesktopEvent {
 	uint64_t window;
@@ -29,6 +47,7 @@ struct DesktopEvent {
 	int32_t x=0,y=0;
 	std::string keymap{};
 	std::vector<uint32_t> held_keys{};
+	std::shared_ptr<const TextComposition> composition{};
 };
 
 // The window system the presentation talks to, which decides the surface type a graphics driver is given.
@@ -80,8 +99,9 @@ struct DesktopPresentation {
 	std::function<std::optional<std::pair<int32_t,int32_t>>()> screen_size;
 	// Requests or leaves maximization while retaining the surface a graphics context renders into.
 	std::function<void(uint64_t,bool)> maximize;
-	// The pointer over the program's windows: a system cursor by its IDC_ identifier (32512 the arrow), or none for 0.
-	std::function<void(uint32_t shape)> cursor;
+	// The pointer over the program's windows: a system cursor by its IDC_ identifier (32512 the arrow), or none for 0; or the picture
+	// of a cursor of the program, beside the system cursor to show where it cannot be.
+	std::function<void(uint32_t shape,std::shared_ptr<const CursorPicture> picture)> cursor;
 	// Shows the pixels of a child window drawn by GDI over the surfaces drivers render to in the host window of its root (handle), at (x,
 	// y) of its frame: Windows composes child windows over a parent's swap chain, as the edit box of a pane drawn by Direct2D. No size
 	// removes the window's surface. Input keeps going to the host window.
@@ -113,6 +133,9 @@ struct DesktopPresentation {
 	// Requests or leaves full screen for a top-level window, as Windows shows one whose rectangle covers the screen unless it is
 	// maximized with its caption. Said before the window's frame.
 	std::function<void(uint64_t,bool)> full_screen;
+	// Where the program takes text now, for the input method of the host, or that it takes none. `restart` drops what is being composed.
+	// Absent where the host has no input methods.
+	std::function<void(const std::optional<TextPlace> &place,bool restart)> text_input;
 };
 
 }

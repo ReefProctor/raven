@@ -7,6 +7,7 @@
 
 #include <functional>
 #include <map>
+#include <set>
 #include <optional>
 #include <vector>
 #include <string>
@@ -24,14 +25,19 @@ public:
 	uint64_t load(std::string name, bool only_map = false, uint32_t search_flags = 0);
 	// The base of a library already loaded from this path, zero when there is none; it takes no reference.
 	uint64_t find(const std::string &name) const;
-	// Gives one reference back; at the last one the library is told its process is done with it and a later load starts it afresh.
+	// Gives one reference back; at the last one the library, and those that only it needed, are told that their process is done with them
+	// and leave it, so that a later load starts them afresh.
 	// False when the handle is not a library loaded from a path.
 	bool release(uint64_t handle);
+	// Another reference to the library at this base, or, pinned, one that keeps it until the process ends.
+	void reference(uint64_t base, bool pin);
 	// Where the program lives, in the guest's spelling: a library named without a path is looked for there first.
 	// Images with static thread local storage register there when they are mapped.
 	void set_tls(NativeX86Tls *value) { tls = value; }
 	// Called with each library once it is mapped, so memory services know its pages.
 	void set_mapped(std::function<void(PEModule &)> hook) { mapped_hook = std::move(hook); }
+	// Called once the images of a load are bound and mapped, before any of them starts.
+	void set_bound(std::function<void()> hook) { bound_hook = std::move(hook); }
 	void set_unmapped(std::function<void(PEModule &)> hook) { unmapped_hook = std::move(hook); }
 	void set_application_directory(std::u16string directory) { application_directory = std::move(directory); }
 	// Called when a library has started (true) and when it is told its process is done with it (false): only a library in between hears
@@ -65,10 +71,18 @@ private:
 	};
 	// Libraries loaded from a file, by the lower case host path they were read from.
 	std::map<std::string, Held> held;
+	// Libraries loaded while the program runs, in the order they started, which leave with their last user; and those leaving now.
+	std::vector<PEModule *> visiting;
+	std::set<const PEModule *> leaving;
+	void unmap(PEModule &module);
+	std::vector<PEModule *> take_unreachable();
+	void drop_unreachable();
+	void hold_again(PEModule &module);
 	std::optional<std::string> path_key(const std::string &name) const;
 	std::u16string application_directory;
 	NativeX86Tls *tls = nullptr;
 	std::function<void(PEModule &)> mapped_hook, unmapped_hook;
+	std::function<void()> bound_hook;
 	std::function<void(PEModule &, bool)> started_hook;
 	PEModule *bring(const std::string &name);
 	struct LoaderLock;

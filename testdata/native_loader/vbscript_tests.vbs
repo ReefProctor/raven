@@ -38,11 +38,36 @@ Check Abs(-4), "4", "Abs"
 Check Sgn(-4), "-1", "Sgn"
 Check Sqr(16), "4", "Sqr"
 Check Hex(255), "FF", "Hex"
+Check LenB("abc"), "6", "a character has two bytes"
+Check LenB(ChrB(65)), "1", "one byte alone"
+Check AscB(MidB("abc", 3, 1)), "98", "a byte in the middle"
+Check LeftB("abc", 4), "ab", "the first bytes"
+Check RightB("abc", 2), "c", "the last bytes"
+Check InStrB("abc", "b"), "3", "a place counted in bytes"
+Check InStrB(4, "abcb", "b"), "7", "from a place on"
+Check Escape("a b/" & ChrW(233) & ChrW(8364)), "a%20b/%E9%u20AC", "Escape"
+Check Unescape("a%20b%u20ac%zz") = "a b" & ChrW(8364) & "%zz", "True", "Unescape"
+Dim former
+former = SetLocale("en-gb")
+Check GetLocale, "2057", "a locale by its name"
+Check SetLocale(former), "2057", "the locale before"
 Check Hex(-1), "FFFF", "Hex of an Integer"
 Check Oct(8), "10", "Oct"
 Check CStr(True), "True", "CStr of a Boolean"
 Check CBool("true"), "True", "CBool of text"
 Check CLng("42"), "42", "CLng of text"
+
+' Objects by a name, new, and running ones.
+Check TypeName(GetObject("", "Scripting.Dictionary")), "Dictionary", "a new object of a class"
+On Error Resume Next
+Dim nowhere
+Set nowhere = GetObject("no such thing")
+Check Err.Number, "432", "a name that leads nowhere"
+Err.Clear
+Set nowhere = GetObject(, "Scripting.Dictionary")
+Check Err.Number, "429", "no running object of a class"
+Err.Clear
+On Error GoTo 0
 
 ' Strings.
 Check Len("hello"), "5", "Len"

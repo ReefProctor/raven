@@ -209,6 +209,8 @@ struct engine {
 	UINT depth;
 	DWORD thread;
 	ULONG random_seed;
+	/* What SetLocale was last given, or the user's own. */
+	LCID locale;
 };
 
 void vbs_failure_clear(script_failure *failure);
@@ -219,6 +221,8 @@ void vbs_add_code(engine *en, script_code *code);
 IDispatch *vbs_item_object(engine *en, UINT index);
 /* CreateObject: an object of a ProgID or {CLSID} through COM. */
 HRESULT vbs_create_object(engine *en, const WCHAR *name, IDispatch **out);
+/* As GetObject: a name or a class that is NULL is one not given. */
+HRESULT vbs_find_object(engine *en, const WCHAR *name, const WCHAR *program, IDispatch **out);
 /* GetRef: an object whose default method calls the script's procedure of this name; NULL when there is none. */
 IDispatch *vbs_function_ref(engine *en, const WCHAR *name);
 /* A new RegExp object. */
@@ -247,6 +251,7 @@ BOOL vbs_raise(script_failure *failure, LONG number, const WCHAR *description);
 const WCHAR *vbs_error_text(LONG number);
 /* The value of a variant: the default property of an object, what a reference points at. */
 HRESULT vbs_value_of(const VARIANT *in, VARIANT *out);
+BOOL vbs_raise_result(script_failure *failure, HRESULT hr);
 HRESULT vbs_to_text(const VARIANT *in, BSTR *out);
 HRESULT vbs_to_number(const VARIANT *in, double *out);
 HRESULT vbs_to_long(const VARIANT *in, LONG *out);
@@ -264,6 +269,7 @@ HRESULT vbs_invoke(IDispatch *object, const WCHAR *name, WORD flags, VARIANT *ar
 #define VBS_E_UNDEFINED 500
 #define VBS_E_NOT_SUPPORTED 438
 #define VBS_E_CANNOT_CREATE 429
+#define VBS_E_NAME_NOT_FOUND 432
 #define VBS_E_WRONG_ARGUMENTS 450
 #define VBS_E_OUT_OF_MEMORY 7
 #define VBS_E_NAME_REDEFINED 1041

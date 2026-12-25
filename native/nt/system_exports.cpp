@@ -151,8 +151,6 @@ std::span<const std::pair<std::string_view, uint16_t>> system_export_ordinals(st
 		return xinput1_4_ordinals;
 	if (dll == "uxtheme.dll")
 		return uxtheme_ordinals;
-	if (dll == "wldap32.dll")
-		return wldap32_spec_ordinals;
 	if (dll == "activeds.dll")
 		return activeds_spec_ordinals;
 	if (dll == "winspool.drv")
@@ -197,6 +195,13 @@ bool program_may_replace(std::string_view dll)
 	const auto names = system_library_names();
 	return prefer_local && std::find(names.begin(), names.end(), dll) != names.end() &&
 		std::find(std::begin(core_system_libraries), std::end(core_system_libraries), dll) == std::end(core_system_libraries);
+}
+
+bool runtime_answers(std::string_view dll)
+{
+	const auto names = system_library_names();
+	return dll.starts_with("raven-") || std::find(names.begin(), names.end(), dll) != names.end() ||
+		std::find(std::begin(runtime_components), std::end(runtime_components), dll) != std::end(runtime_components);
 }
 
 }

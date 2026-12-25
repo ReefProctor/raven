@@ -56,7 +56,7 @@ constexpr uint64_t read_rights = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_
 constexpr uint64_t run_rights = read_rights | LANDLOCK_ACCESS_FS_EXECUTE;
 
 enum : char { request_open = 'o', request_spawn = 's', request_address = 'a', request_host = 'h', request_change = 'c', request_link = 'l',
-	request_host_for = 'f', request_notice = 'n' };
+	request_host_for = 'f', request_notice = 'n', request_mail = 'm', request_mail_for = 'w' };
 
 bool send_message(int socket, const std::string &bytes, const std::vector<int> &descriptors)
 {
@@ -337,6 +337,16 @@ void link_for(int socket)
 				parts.erase(parts.begin(), parts.begin() + 2);
 				send_message(socket, answer(sandbox().launch_on_host(name, parts, from_utf8(caller), true) ? 1 : 0, 0), {});
 			}
+		} else if (linked && bytes.size() >= 2 && bytes[0] == request_mail_for) {
+			// The address, the program that asked, then each file.
+			auto parts = request_parts(bytes);
+			if (parts.size() < 2)
+				send_message(socket, answer(-1, EINVAL), {});
+			else {
+				const auto address = parts[0], caller = parts[1];
+				parts.erase(parts.begin(), parts.begin() + 2);
+				send_message(socket, answer(sandbox().compose_on_host(address, parts, from_utf8(caller), true) ? 1 : 0, 0), {});
+			}
 		} else if (linked && (bytes.empty() || (bytes[0] != request_address && bytes[0] != request_notice)))
 			send_message(socket, answer(-1, EACCES), {});
 		else if (bytes.size() >= 9 && bytes[0] == request_open)
@@ -352,6 +362,13 @@ void link_for(int socket)
 			if (!parts.empty())
 				parts.erase(parts.begin());
 			send_message(socket, answer(sandbox().open_on_host(name, parts) ? 1 : 0, 0), {});
+		} else if (bytes.size() >= 2 && bytes[0] == request_mail) {
+			// The address, then each file.
+			auto parts = request_parts(bytes);
+			const auto address = parts.empty() ? std::string() : parts.front();
+			if (!parts.empty())
+				parts.erase(parts.begin());
+			send_message(socket, answer(sandbox().compose_mail(address, parts) ? 1 : 0, 0), {});
 		} else if (bytes.size() >= 2 && bytes[0] == request_address)
 			send_message(socket, answer(sandbox().open_address(bytes.substr(1)) ? 1 : 0, 0), {});
 		else if (bytes.size() >= 2 && bytes[0] == request_notice) {
@@ -497,10 +514,11 @@ bool confine(const std::filesystem::path &prefix, bool abstract_sockets)
 		if (grant.write)
 			writable.push_back(grant.host);
 	// raven-roots holds the code signing roots the runtime downloads from Microsoft the first time it checks a signature.
-	// raven-nvidia holds NVIDIA's shader cache: the one the host's programs share stays closed to the program.
+	// raven-nvidia holds NVIDIA's shader cache and raven-opencl the kernels the OpenCL drivers compiled: those the host's programs share
+	// stay closed to the program.
 	// A link at one of these names gets no rule: a program that can write the cache folder could point it at any folder.
 	if (!cache.empty() && !replaceable(cache, writable))
-		for (const char *kept : {"mesa_shader_cache", "mesa_shader_cache_db", "mesa_shader_cache_sf", "fontconfig", "raven-roots", "raven-nvidia"}) {
+		for (const char *kept : {"mesa_shader_cache", "mesa_shader_cache_db", "mesa_shader_cache_sf", "fontconfig", "raven-roots", "raven-nvidia", "raven-opencl"}) {
 			std::filesystem::create_directories(cache / kept, error);
 			allow(ruleset, cache / kept, all, all, O_NOFOLLOW | O_DIRECTORY);
 		}
@@ -545,6 +563,8 @@ bool confine(const std::filesystem::path &prefix, bool abstract_sockets)
 		// Mesa adds its own subfolder. Make its default explicit before Steam can replace it, and keep any user override.
 		if (::setenv("MESA_SHADER_CACHE_DIR", cache.c_str(), 0))
 			std::fprintf(stderr, "raven: cannot set the Mesa shader cache path: %s\n", std::strerror(errno));
+		for (const char *driver : {"POCL_CACHE_DIR", "NEO_CACHE_DIR"})
+			::setenv(driver, (cache / "raven-opencl").c_str(), 1);
 	}
 	if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || ::syscall(SYS_landlock_restrict_self, ruleset, 0)) {
 		::close(ruleset);
@@ -653,28 +673,40 @@ std::pair<pid_t, int> brokered_spawn(const std::vector<std::string> &arguments, 
 	return {pid_t(pid), returned.empty() ? -1 : returned[0]};
 }
 
-bool brokered_host(std::string_view name, const std::vector<std::string> &targets)
+// A request whose parts are each ended by a zero but the last.
+static std::string joined_request(char kind, std::string_view first, const std::vector<std::string> &rest)
 {
-	std::string request(1, request_host);
-	request += name;
-	for (const auto &target : targets) {
+	std::string request(1, kind);
+	request += first;
+	for (const auto &part : rest) {
 		request += '\0';
-		request += target;
+		request += part;
 	}
+	return request;
+}
+
+static bool granted(const std::string &request)
+{
 	std::vector<int> returned;
-	const bool opened = ask(request, {}, returned) == 1;
+	const bool done = ask(request, {}, returned) == 1;
 	for (const int descriptor : returned)
 		::close(descriptor);
-	return opened;
+	return done;
+}
+
+bool brokered_host(std::string_view name, const std::vector<std::string> &targets)
+{
+	return granted(joined_request(request_host, name, targets));
+}
+
+bool brokered_mail(std::string_view address, const std::vector<std::string> &files)
+{
+	return granted(joined_request(request_mail, address, files));
 }
 
 bool brokered_address(std::string_view address)
 {
-	std::vector<int> returned;
-	const bool opened = ask(std::string(1, request_address) + std::string(address), {}, returned) == 1;
-	for (const int descriptor : returned)
-		::close(descriptor);
-	return opened;
+	return granted(std::string(1, request_address) + std::string(address));
 }
 
 static std::string notice_request(std::string_view application, std::string_view title, std::string_view text)
@@ -690,11 +722,7 @@ static std::string notice_request(std::string_view application, std::string_view
 
 bool brokered_notice(std::string_view application, std::string_view title, std::string_view text)
 {
-	std::vector<int> returned;
-	const bool shown = ask(notice_request(application, title, text), {}, returned) == 1;
-	for (const int descriptor : returned)
-		::close(descriptor);
-	return shown;
+	return granted(notice_request(application, title, text));
 }
 
 int host_broker_channel()
@@ -728,39 +756,37 @@ bool host_brokered()
 	return outer_socket >= 0;
 }
 
-bool forwarded_host(std::string_view name, const std::vector<std::string> &targets, std::string_view caller)
+static bool granted_outside(const std::string &request)
 {
-	std::string request(1, request_host_for);
-	request += name;
-	request += '\0';
-	request += caller;
-	for (const auto &target : targets) {
-		request += '\0';
-		request += target;
-	}
 	std::vector<int> returned;
-	const bool opened = ask_on(outer_socket, outer_lock(), request, {}, returned) == 1;
+	const bool done = ask_on(outer_socket, outer_lock(), request, {}, returned) == 1;
 	for (const int descriptor : returned)
 		::close(descriptor);
-	return opened;
+	return done;
+}
+
+bool forwarded_host(std::string_view name, const std::vector<std::string> &targets, std::string_view caller)
+{
+	auto parts = targets;
+	parts.emplace(parts.begin(), caller);
+	return granted_outside(joined_request(request_host_for, name, parts));
+}
+
+bool forwarded_mail(std::string_view address, const std::vector<std::string> &files, std::string_view caller)
+{
+	auto parts = files;
+	parts.emplace(parts.begin(), caller);
+	return granted_outside(joined_request(request_mail_for, address, parts));
 }
 
 bool forwarded_address(std::string_view address)
 {
-	std::vector<int> returned;
-	const bool opened = ask_on(outer_socket, outer_lock(), std::string(1, request_address) + std::string(address), {}, returned) == 1;
-	for (const int descriptor : returned)
-		::close(descriptor);
-	return opened;
+	return granted_outside(std::string(1, request_address) + std::string(address));
 }
 
 bool forwarded_notice(std::string_view application, std::string_view title, std::string_view text)
 {
-	std::vector<int> returned;
-	const bool shown = ask_on(outer_socket, outer_lock(), notice_request(application, title, text), {}, returned) == 1;
-	for (const int descriptor : returned)
-		::close(descriptor);
-	return shown;
+	return granted_outside(notice_request(application, title, text));
 }
 
 }

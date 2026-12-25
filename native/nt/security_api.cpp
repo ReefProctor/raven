@@ -653,9 +653,6 @@ void register_security_api(ApiRegistry &registry, KernelContext &context)
 		mask &= ~0xf0000000U;
 		call.store<uint32_t>(call[0], mask);
 	});
-	// Descriptors are not kept: every object answers with the same one, so setting one changes nothing that could be read back.
-	registry.add("SetSecurityInfo", 7, [&objects](ApiCall &call) { call.ret(0); });
-	registry.add("SetNamedSecurityInfoW", 7, [](ApiCall &call) { call.ret(0); });
 	// The access a descriptor grants to the token's account: the entries of its list in order, allow entries adding rights and deny entries
 	// refusing them, for the account, its group, the users of the machine and everyone.
 	registry.add("AccessCheck", 8, [&objects](ApiCall &call) {
@@ -996,132 +993,6 @@ void register_security_api(ApiRegistry &registry, KernelContext &context)
 		const auto sid = well_known_sid(call.u32(1));
 		call.ret(!sid.empty() && sid_length(call, call[0]) == sid.size() && call.read(call[0], sid.size()) == sid);
 	});
-	// A descriptor as one self-relative block that the program frees with LocalFree: the owner, group and ACL pointers point inside it.
-	struct Entry {
-		uint8_t flags;
-		uint32_t mask;
-		std::vector<uint8_t> sid;
-	};
-	const auto answer_descriptor = [&context](ApiCall &call, const std::vector<uint8_t> &owner, const std::vector<uint8_t> &group,
-		const std::vector<Entry> &entries, uint16_t inheritance) {
-		const uint32_t wanted = call.u32(2);
-		std::vector<uint8_t> acl(acl_header);
-		acl[0] = 2;
-		for (const auto &entry : entries) {
-			const uint16_t size = uint16_t(8 + entry.sid.size());
-			const size_t at = acl.size();
-			acl.resize(at + size);
-			acl[at + 1] = entry.flags;
-			std::memcpy(acl.data() + at + 2, &size, 2);
-			std::memcpy(acl.data() + at + 4, &entry.mask, 4);
-			std::memcpy(acl.data() + at + 8, entry.sid.data(), entry.sid.size());
-		}
-		const uint16_t acl_size = uint16_t(acl.size()), count = uint16_t(entries.size());
-		std::memcpy(acl.data() + 2, &acl_size, 2);
-		std::memcpy(acl.data() + 4, &count, 2);
-		std::vector<uint8_t> block(20);
-		const auto place = [&](const std::vector<uint8_t> &bytes) {
-			const uint32_t at = uint32_t(block.size());
-			block.insert(block.end(), bytes.begin(), bytes.end());
-			while (block.size() % 4)
-				block.push_back(0);
-			return at;
-		};
-		const uint32_t owner_at = place(owner), group_at = place(group), dacl_at = place(acl);
-		const uint16_t control = 0x8000 | dacl_present | inheritance;
-		block[0] = 1;
-		std::memcpy(block.data() + 2, &control, 2);
-		std::memcpy(block.data() + 4, &owner_at, 4);
-		std::memcpy(block.data() + 8, &group_at, 4);
-		std::memcpy(block.data() + 16, &dacl_at, 4);
-		const auto memory = context.allocator.allocate(block.size(), true);
-		if (!memory) {
-			call.ret(8);
-			return;
-		}
-		call.write(memory, block);
-		if (call[3] && (wanted & 1))
-			call.store_pointer(call[3], memory + owner_at);
-		if (call[4] && (wanted & 2))
-			call.store_pointer(call[4], memory + group_at);
-		if (call[5] && (wanted & 4))
-			call.store_pointer(call[5], memory + dacl_at);
-		if (call[6] && (wanted & 8))
-			call.store_pointer(call[6], 0);
-		if (call[7])
-			call.store_pointer(call[7], memory);
-		else
-			context.allocator.release(memory);
-		call.ret(0);
-	};
-	// Objects other than files are owned by the account, and readable and usable by everyone.
-	const auto security_info = [answer_descriptor](ApiCall &call) {
-		answer_descriptor(call, user_sid(), make_sid(5, {21, 1000, 1000, 1000, 513}), {{0, 0x1f01ffU, make_sid(1, {0})}}, 0);
-	};
-	// A file or directory carries the list Windows gives it. The drive's root, Windows and the Program Files folders belong to
-	// TrustedInstaller; what an installer creates in them inherits their list and belongs to the administrators. Only those, SYSTEM and
-	// TrustedInstaller may change them, the users may read and run them, and programs such as installers check that before they trust a
-	// folder. Everywhere else the account owns what it has, with SYSTEM and the administrators.
-	const auto file_security = [answer_descriptor](ApiCall &call, std::u16string path, bool directory) {
-		if (path.starts_with(u"\\\\?\\"))
-			path.erase(0, 4);
-		for (auto &character : path)
-			character = character == u'/' ? u'\\' : character >= u'a' && character <= u'z' ? char16_t(character - 32) : character;
-		while (path.size() > 2 && path.back() == u'\\')
-			path.pop_back();
-		const auto system = make_sid(5, {18}), administrators = make_sid(5, {32, 544}), users = make_sid(5, {32, 545});
-		const auto installer = make_sid(5, {80, 956008885, 3418522649U, 1831038044, 1853292631, 2271478464U});
-		const uint32_t full = 0x1f01ffU, read_run = 0x1200a9U, modify = 0x1301bfU;
-		// Entries of a directory pass to what is made in it (objects and containers); an entry only for those does not apply to the folder.
-		const uint8_t passed = directory ? 0x3 : 0, only_below = 0xb, inherited = 0x10;
-		if (path.size() == 2 && path[1] == u':') {
-			answer_descriptor(call, installer, system, {{passed, full, administrators}, {passed, full, system}, {passed, read_run, users},
-				{0, 0x4, make_sid(5, {11})}, {only_below, modify, make_sid(5, {11})}}, 0x1000);
-			return;
-		}
-		std::u16string_view top;
-		for (const std::u16string_view folder : {u"C:\\WINDOWS", u"C:\\PROGRAM FILES", u"C:\\PROGRAM FILES (X86)"})
-			if (path.starts_with(folder) && (path.size() == folder.size() || path[folder.size()] == u'\\'))
-				top = folder;
-		if (!top.empty()) {
-			const bool own = path.size() == top.size();
-			const uint8_t from = own ? 0 : inherited;
-			std::vector<Entry> entries{{uint8_t(passed | from), full, installer}, {uint8_t(passed | from), full, system},
-				{uint8_t(passed | from), full, administrators}, {uint8_t(passed | from), read_run, users},
-				{uint8_t(passed | from), read_run, make_sid(15, {2, 1})}};
-			if (directory)
-				entries.push_back({uint8_t(only_below | from), 0x10000000U, make_sid(3, {0})});
-			answer_descriptor(call, own ? installer : administrators, system, entries, own ? 0x1400 : 0x400);
-			return;
-		}
-		answer_descriptor(call, user_sid(), make_sid(5, {21, 1000, 1000, 1000, 513}),
-			{{uint8_t(passed | inherited), full, system}, {uint8_t(passed | inherited), full, administrators},
-				{uint8_t(passed | inherited), full, user_sid()}}, 0x400);
-	};
-	// GetSecurityInfo of a file asks the handle's file.
-	registry.add("GetSecurityInfo", 8, [&objects, security_info, file_security](ApiCall &call) {
-		if (call.u32(1) == 1)
-			if (const auto file = objects.object_as<FileObject>(call[0])) {
-				file_security(call, file->dos_path, file->directory);
-				return;
-			}
-		security_info(call);
-	});
-	// A file or directory that is not there has no descriptor to give.
-	registry.add("GetNamedSecurityInfoW", 8, [&context, security_info, file_security](ApiCall &call) {
-		if (call.u32(1) == 1) {
-			const auto name = call.wide(call[0], 32768);
-			const auto resolved = context.paths.resolve(name);
-			if (!resolved || !resolved->exists) {
-				call.ret(resolved && !resolved->parent_exists ? 3 : 2);
-				return;
-			}
-			std::error_code error;
-			file_security(call, context.paths.full(name), std::filesystem::is_directory(resolved->host, error));
-			return;
-		}
-		security_info(call);
-	});
 	// The descriptor of a kernel object, self-relative: the user owns what the process made, with the user's domain group, and a DACL that is
 	// present but null leaves the object open to everyone, which is how the runtime checks access to its objects.
 	const auto object_descriptor = [](uint32_t wanted) {
@@ -1149,21 +1020,6 @@ void register_security_api(ApiRegistry &registry, KernelContext &context)
 		std::memcpy(descriptor.data() + 2, &control, 2);
 		return descriptor;
 	};
-	registry.add("NtQuerySecurityObject", 5, [&objects, object_descriptor](ApiCall &call) {
-		if (call[0] != UINT64_MAX && call[0] != UINT64_MAX - 1 && !objects.object(call[0])) {
-			call.ret(0xc0000008U);
-			return;
-		}
-		const auto descriptor = object_descriptor(call.u32(1));
-		if (call[4])
-			call.store<uint32_t>(call[4], uint32_t(descriptor.size()));
-		if (call.u32(3) < descriptor.size()) {
-			call.ret(0xc0000023U);
-			return;
-		}
-		call.write(call[2], descriptor);
-		call.ret(0);
-	});
 	// A registry key answers the same descriptor as the runtime's objects; the size needed comes back with ERROR_INSUFFICIENT_BUFFER.
 	registry.add("RegGetKeySecurity", 4, [object_descriptor](ApiCall &call) {
 		if (!call[0] || !call[3]) {
@@ -1179,11 +1035,6 @@ void register_security_api(ApiRegistry &registry, KernelContext &context)
 		}
 		call.write(call[2], descriptor);
 		call.ret(0);
-	});
-	// Objects keep no descriptor of their own, so a new one is accepted for any object that exists.
-	registry.add("NtSetSecurityObject", 3, [&objects](ApiCall &call) {
-		const bool known = call[0] == UINT64_MAX || call[0] == UINT64_MAX - 1 || objects.object(call[0]);
-		call.ret(!known ? 0xc0000008U : !call[2] ? 0xc000000dU : 0);
 	});
 	// No job objects exist by name here, so opening one finds nothing.
 	registry.add("NtOpenJobObject", 3, [](ApiCall &call) { call.ret(0xc0000034U); });
@@ -1592,10 +1443,6 @@ void register_security_api(ApiRegistry &registry, KernelContext &context)
 					call.store<uint32_t>(call[4], uint32_t(text.size() + 1));
 				call.ret(1);
 			});
-	// RtlEncryptMemory and RtlDecryptMemory (SystemFunction040 and 041) keep a buffer unreadable to other processes while it sits in
-	// memory; a process of the prefix is not visible to the others, so the bytes stay as they are and both directions succeed.
-	registry.add("SystemFunction040", 3, [](ApiCall &call) { call.ret(0); });
-	registry.add("SystemFunction041", 3, [](ApiCall &call) { call.ret(0); });
 	// An AppContainer's SID is S-1-15-2 and the SHA-256 of its lowercased name split in seven words.
 	const auto container_sid = [&context](ApiCall &call, uint64_t name, uint64_t out) {
 		auto text = call.wide(name, 64);
@@ -1753,7 +1600,7 @@ void register_security_api(ApiRegistry &registry, KernelContext &context)
 			std::vector<uint8_t> sid;
 			if (form == 0 && valid_sid(call, name))
 				sid = call.read(name, sid_length(call, name));
-			else if (form == 1 && (sid = named_sid(wide ? call.wide(name, 64) : from_ansi(call.narrow(name, 64), context.launch.ansi_code_page))).size())
+			else if (form == 1 && (sid = named_sid(wide ? call.wide(name, 64) : from_ansi(call.narrow(name, 64), system_ansi_page()))).size())
 				;
 			else {
 				call.ret(1332);

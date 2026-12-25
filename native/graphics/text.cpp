@@ -4,7 +4,9 @@
 #include "include/core/SkFont.h"
 #include "include/core/SkFontMetrics.h"
 #include "include/core/SkFontMgr.h"
+#include "include/core/SkMatrix.h"
 #include "include/core/SkPaint.h"
+#include "include/core/SkPath.h"
 #include "include/core/SkTypeface.h"
 #include "include/core/SkStream.h"
 #include "include/ports/SkFontMgr_empty.h"
@@ -537,6 +539,134 @@ std::vector<uint8_t> TextRenderer::render_glyph_box(std::span<const uint8_t,92> 
 	const SkPoint at{SkScalar(-box.left),SkScalar(-box.top)};
 	canvas.drawGlyphs({&id,1},{&at,1},{0,0},font,paint);
 	return alpha;
+}
+
+namespace {
+
+// The path of one glyph, whose y grows downward, as the contours of a GlyphOutline.
+struct OutlineWriter {
+	using Outline=TextRenderer::GlyphOutline;
+	using Point=Outline::Point;
+	std::vector<Outline::Contour> &contours;
+	bool all_cubic;
+
+	static Point turned(SkPoint point) { return {point.fX,-point.fY}; }
+	static bool same(Point a,Point b) { return a.x==b.x && a.y==b.y; }
+
+	Outline::Part &part(Outline::Kind kind,bool fresh=false)
+	{
+		auto &parts=contours.back().parts;
+		if (fresh || parts.empty() || parts.back().kind!=kind) parts.push_back({kind,{}});
+		return parts.back();
+	}
+
+	Point last() const
+	{
+		const auto &own=contours.back();
+		return own.parts.empty() ? own.start : own.parts.back().points.back();
+	}
+
+	void quadratic(Point control,Point to)
+	{
+		if (all_cubic) {
+			const Point from=last();
+			auto &points=part(Outline::cubic).points;
+			points.push_back({(from.x+2*control.x)/3,(from.y+2*control.y)/3});
+			points.push_back({(to.x+2*control.x)/3,(to.y+2*control.y)/3});
+			points.push_back(to);
+			return;
+		}
+		auto &parts=contours.back().parts;
+		bool fresh=true;
+		if (!parts.empty() && parts.back().kind==Outline::quadratic) {
+			// Fonts leave the point halfway between two controls out; what comes back is that point to the 64th of a pixel.
+			auto &points=parts.back().points;
+			const Point before=points[points.size()-2],middle=points.back();
+			if (std::abs((before.x+control.x)/2-middle.x)<=1/32.0f && std::abs((before.y+control.y)/2-middle.y)<=1/32.0f) {
+				points.pop_back();
+				fresh=false;
+			}
+		}
+		auto &points=part(Outline::quadratic,fresh).points;
+		points.push_back(control);
+		points.push_back(to);
+	}
+
+	// A contour closes by itself, so a line back to its start is not written.
+	void close()
+	{
+		if (contours.empty()) return;
+		auto &own=contours.back();
+		if (!own.parts.empty() && own.parts.back().kind==Outline::lines && same(own.parts.back().points.back(),own.start)) {
+			own.parts.back().points.pop_back();
+			if (own.parts.back().points.empty()) own.parts.pop_back();
+		}
+		if (own.parts.empty()) contours.pop_back();
+	}
+
+	void write(const SkPath &path)
+	{
+		const auto points=path.points();
+		size_t at=0;
+		for (const auto verb : path.verbs()) {
+			switch (verb) {
+			case SkPathVerb::kMove:
+				close();
+				contours.push_back({turned(points[at++]),{}});
+				break;
+			case SkPathVerb::kLine:
+				part(Outline::lines).points.push_back(turned(points[at++]));
+				break;
+			case SkPathVerb::kQuad:
+			case SkPathVerb::kConic:
+				quadratic(turned(points[at]),turned(points[at+1]));
+				at+=2;
+				break;
+			case SkPathVerb::kCubic:
+				for (int index=0;index<3;++index) part(Outline::cubic).points.push_back(turned(points[at++]));
+				break;
+			case SkPathVerb::kClose:
+				break;
+			}
+		}
+		close();
+	}
+};
+
+}
+
+std::optional<TextRenderer::GlyphOutline> TextRenderer::glyph_outline(std::span<const uint8_t,92> definition,uint16_t value,bool is_glyph,
+	std::span<const float,4> matrix,bool all_cubic,bool covered)
+{
+	if (is_marlett(definition)) return std::nullopt;
+	auto font=state->logical(definition);
+	Resolved glyph{value,-1};
+	if (!is_glyph) glyph=logical_glyphs(font,std::span<const uint16_t>(&value,1),state->fallbacks)[0];
+	if (glyph.fallback>=0) font.setTypeface(state->fallbacks[size_t(glyph.fallback)]);
+	SkScalar width=0;
+	font.getWidths({&glyph.id,1},{&width,1});
+	GlyphOutline result{};
+	result.advance={matrix[0]*width,matrix[1]*width};
+	result.box.advance=int32_t(std::lround(result.advance.x));
+	const auto own=font.getPath(glyph.id);
+	if (!own) return std::nullopt;
+	const auto path=own->makeTransform(SkMatrix::MakeAll(matrix[0],-matrix[2],0,-matrix[1],matrix[3],0,0,0,1));
+	const auto bounds=path.computeTightBounds();
+	if (path.isEmpty() || bounds.isEmpty()) return result;
+	result.box={int32_t(std::floor(bounds.left())),int32_t(std::floor(bounds.top())),int32_t(std::ceil(bounds.right())),int32_t(std::ceil(bounds.bottom())),
+		result.box.advance};
+	OutlineWriter{result.contours,all_cubic}.write(path);
+	if (!covered) return result;
+	const int64_t across=int64_t(result.box.right)-result.box.left,down=int64_t(result.box.bottom)-result.box.top;
+	if (across>16384 || down>16384 || across*down>32*1024*1024) throw uint32_t(87);
+	result.coverage.resize(size_t(across*down));
+	SkBitmap bitmap;
+	if (!bitmap.installPixels(SkImageInfo::MakeA8(int(across),int(down)),result.coverage.data(),size_t(across))) throw std::bad_alloc();
+	SkCanvas canvas(bitmap); canvas.clear(SK_ColorTRANSPARENT);
+	SkPaint paint; paint.setColor(SK_ColorBLACK); paint.setAntiAlias(font.getEdging()!=SkFont::Edging::kAlias);
+	canvas.translate(SkScalar(-result.box.left),SkScalar(-result.box.top));
+	canvas.drawPath(path,paint);
+	return result;
 }
 
 std::vector<uint8_t> TextRenderer::render_glyphs(std::span<const uint8_t,92> definition,std::span<const uint16_t> glyphs,

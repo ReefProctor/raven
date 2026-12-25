@@ -1,4 +1,5 @@
 #include "windows.h"
+#include "display_config.h"
 #include <unistd.h>
 #include "nt/child_process.h"
 #include "nt/device_tree.h"
@@ -904,7 +905,7 @@ void NativeWindows::register_manager_api(ApiRegistry &registry)
 	// A property is named by an atom or by text, wide or ANSI, compared without case.
 	const auto property_key = [](ApiCall &call, bool wide) {
 		std::u16string key = call[1] <= 0xffff ? u"#" + widen_ascii(std::to_string(call[1])) :
-			wide ? call.wide(call[1], 255) : from_ansi(call.narrow(call[1], 255), 1252);
+			wide ? call.wide(call[1], 255) : from_ansi(call.narrow(call[1], 255), system_ansi_page());
 		for (auto &character : key)
 			character = upper_case(character);
 		return key;
@@ -1605,16 +1606,9 @@ void NativeWindows::register_manager_api(ApiRegistry &registry)
 		call.ret(1);
 	});
 	registry.add("IsMouseInPointerEnabled", 0, [this](ApiCall &call) { call.ret(mouse_in_pointer); });
-	// There is no display topology to report: callers fall back to their single-monitor behavior.
-	registry.add("GetDisplayConfigBufferSizes", 3, [](ApiCall &call) {
-		if (call[1]) call.store<uint32_t>(call[1], 0);
-		if (call[2]) call.store<uint32_t>(call[2], 0);
-		call.ret(50);
-	});
-	registry.add("QueryDisplayConfig", 6, [](ApiCall &call) {
-		if (call[1]) call.store<uint32_t>(call[1], 0);
-		if (call[3]) call.store<uint32_t>(call[3], 0);
-		call.ret(50);
+	register_display_config(registry, [this] {
+		const auto &metrics = objects.nonclient_metrics();
+		return std::pair(uint32_t(metrics.screen_x), uint32_t(metrics.screen_y));
 	});
 }
 

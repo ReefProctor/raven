@@ -11,7 +11,6 @@
 #include <array>
 #include <chrono>
 #include "clock_calibration.h"
-#include <cpuid.h>
 #include <x86intrin.h>
 #include <cstdio>
 #include <cstdlib>
@@ -800,30 +799,7 @@ void register_system_api(ApiRegistry &registry, KernelContext &context)
 		call.ret(1);
 	});
 	registry.add("IsProcessorFeaturePresent", 1, [](ApiCall &call) {
-		unsigned a = 0, b = 0, c = 0, d = 0;
-		__get_cpuid(1, &a, &b, &c, &d);
-		const unsigned leaf1_ecx = c, leaf1_edx = d;
-		unsigned b7 = 0;
-		if (__get_cpuid_max(0, nullptr) >= 7) {
-			__cpuid_count(7, 0, a, b7, c, d);
-		}
-		bool present;
-		switch (call.u32(0)) {
-		case 2: case 14: present = leaf1_ecx >> 13 & 1; break;
-		case 3: present = leaf1_edx >> 23 & 1; break;
-		case 6: present = leaf1_edx >> 25 & 1; break;
-		case 8: case 9: case 12: case 20: case 22: case 23: present = true; break;
-		case 10: present = leaf1_edx >> 26 & 1; break;
-		case 13: present = leaf1_ecx & 1; break;
-		case 17: present = leaf1_ecx >> 26 & 1; break;
-		case 36: present = leaf1_ecx >> 9 & 1; break;
-		case 37: present = leaf1_ecx >> 19 & 1; break;
-		case 38: present = leaf1_ecx >> 20 & 1; break;
-		case 39: present = leaf1_ecx >> 28 & 1; break;
-		case 40: present = b7 >> 5 & 1; break;
-		default: present = false;
-		}
-		call.ret(present);
+		call.ret(call.process.processor().feature_present(call.u32(0)));
 	});
 	const auto system_information = [](ApiCall &call) {
 		// A 32-bit program sees the 36-byte layout and its own address range; GetNativeSystemInfo still names the x64 processor.
@@ -856,7 +832,7 @@ void register_system_api(ApiRegistry &registry, KernelContext &context)
 	// them the YMM registers of AVX. A program asks this before it uses AVX: the .NET runtime runs the code compiled ahead for AVX2,
 	// as paint.net's is, only when the answer has AVX, and compiles every method again otherwise.
 	const auto avx_enabled = [](ApiCall &call) {
-		return call.pointer_width() == 8 && __builtin_cpu_supports("avx") && native_has_avx(call.process.context());
+		return call.pointer_width() == 8 && call.process.processor().feature_present(39);
 	};
 	registry.add("GetEnabledXStateFeatures", 0, [avx_enabled](ApiCall &call) { call.ret(avx_enabled(call) ? 7 : 3); });
 	// Where a CONTEXT keeps an extended state feature: the legacy floating-point state is the FXSAVE area (FltSave on x64,
@@ -1566,40 +1542,6 @@ void register_system_api(ApiRegistry &registry, KernelContext &context)
 		call.write(call[0], bytes);
 		call.ret(1);
 	});
-	// The interface language: one preferred language, English (United States), as a list of names that ends with an empty one.
-	const auto preferred_languages = [](ApiCall &call) {
-		constexpr uint32_t by_name = 8;
-		const std::u16string text = call.u32(0) & by_name ? u"en-US" : u"0409";
-		std::u16string list = text;
-		list.push_back(u'\0');
-		list.push_back(u'\0');
-		if (!call[1] || !call[3]) {
-			call.fail(87);
-			return;
-		}
-		const uint32_t capacity = call.load<uint32_t>(call[3]);
-		call.store<uint32_t>(call[3], uint32_t(list.size()));
-		call.store<uint32_t>(call[1], 1);
-		if (call[2]) {
-			if (capacity < list.size()) {
-				call.fail(122);
-				return;
-			}
-			call.write(call[2], std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(list.data()), list.size() * 2));
-		}
-		call.ret(1);
-	};
-	registry.add("GetThreadPreferredUILanguages", 4, preferred_languages);
-	registry.add("GetUserPreferredUILanguages", 4, preferred_languages);
-	registry.add("GetSystemPreferredUILanguages", 4, preferred_languages);
-	registry.add("GetProcessPreferredUILanguages", 4, preferred_languages);
-	// The list stays the one language the runtime speaks; a program asking for another finds that out from the getters.
-	const auto set_languages = [](ApiCall &call) {
-		if (call[2]) call.store<uint32_t>(call[2], 1);
-		call.ret(1);
-	};
-	registry.add("SetThreadPreferredUILanguages", 3, set_languages);
-	registry.add("SetProcessPreferredUILanguages", 3, set_languages);
 	// Power: always on mains power, no battery, nothing to suspend.
 	registry.add("GetSystemPowerStatus", 1, [](ApiCall &call) {
 		if (!call[0]) {
@@ -1627,16 +1569,6 @@ void register_system_api(ApiRegistry &registry, KernelContext &context)
 	});
 	registry.add("RegisterSuspendResumeNotification", 2, [](ApiCall &call) { call.ret(1); });
 	registry.add("UnregisterSuspendResumeNotification", 1, [](ApiCall &call) { call.ret(1); });
-	// The same registration as powrprof offers it: the handle goes to the caller's variable, and the result is an error code.
-	registry.add("PowerRegisterSuspendResumeNotification", 3, [](ApiCall &call) {
-		if (!call[1] || !call[2]) {
-			call.ret(87);
-			return;
-		}
-		call.store_pointer(call[2], 1);
-		call.ret(0);
-	});
-	registry.add("PowerUnregisterSuspendResumeNotification", 1, [](ApiCall &call) { call.ret(0); });
 	// Giving pages back changes nothing the program can see here.
 	registry.add("DiscardVirtualMemory", 2, [](ApiCall &call) { call.ret(0); });
 	// The display is 96 dpi and every process counts as aware of it (IsProcessDPIAware): the awareness a process asks for is kept and
@@ -1708,6 +1640,8 @@ void register_system_api(ApiRegistry &registry, KernelContext &context)
 		call.store<uint32_t>(call[1], 100);
 		call.ret(0);
 	});
+	// The same for a kind of device, the primary display or one that is held in a hand: the scale itself is the answer.
+	registry.add("GetScaleFactorForDevice", 1, [](ApiCall &call) { call.ret(100); });
 	registry.add("VerSetConditionMask", 3, [](ApiCall &call) {
 		uint64_t mask = call[0];
 		const uint32_t types = call.u32(1);
@@ -2230,23 +2164,28 @@ void register_system_api(ApiRegistry &registry, KernelContext &context)
 		}
 		call.ret(1);
 	});
-	registry.add("GetEnvironmentStringsW", 0, [&, variables](ApiCall &call) {
+	// The block is the caller's to give back; the ANSI one is in the ANSI code page.
+	const auto environment_strings = [&, variables](ApiCall &call, bool wide) {
 		std::u16string block;
 		for (const auto &[key, entry] : variables->values) {
 			block += entry.first + u"=" + entry.second;
 			block.push_back(0);
 		}
 		block.push_back(0);
-		const auto address = context.allocator.allocate(block.size() * 2);
+		const auto narrow = wide ? std::string() : to_ansi(block, system_ansi_page());
+		const auto *data = wide ? reinterpret_cast<const uint8_t *>(block.data()) : reinterpret_cast<const uint8_t *>(narrow.data());
+		const size_t size = wide ? block.size() * 2 : narrow.size();
+		const auto address = context.allocator.allocate(size);
 		if (!address) {
 			call.fail(8);
 			return;
 		}
-		std::vector<uint8_t> bytes(block.size() * 2);
-		std::memcpy(bytes.data(), block.data(), bytes.size());
-		call.write(address, bytes);
+		call.write(address, std::span(data, size));
 		call.ret(address);
-	});
+	};
+	registry.add("GetEnvironmentStringsW", 0, [environment_strings](ApiCall &call) { environment_strings(call, true); });
+	for (const auto *name : {"GetEnvironmentStrings", "GetEnvironmentStringsA"})
+		registry.add(name, 0, [environment_strings](ApiCall &call) { environment_strings(call, false); });
 	// The one user here has no environment apart from the process's own, so a user's block is a copy of it.
 	registry.add("CreateEnvironmentBlock", 3, [&, variables](ApiCall &call) {
 		std::u16string block;
@@ -2269,9 +2208,8 @@ void register_system_api(ApiRegistry &registry, KernelContext &context)
 	registry.add("DestroyEnvironmentBlock", 1, [&](ApiCall &call) {
 		call.ret(context.allocator.release(call[0]));
 	});
-	registry.add("FreeEnvironmentStringsW", 1, [&](ApiCall &call) {
-		call.ret(context.allocator.release(call[0]));
-	});
+	for (const auto *name : {"FreeEnvironmentStringsW", "FreeEnvironmentStringsA"})
+		registry.add(name, 1, [&](ApiCall &call) { call.ret(context.allocator.release(call[0])); });
 
 	// TLS and FLS indexes are process-wide; values belong to the thread that asks, by its id: a new thread may get the thread block of one
 	// that ended, and must not find that thread's values.

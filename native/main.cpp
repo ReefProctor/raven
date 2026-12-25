@@ -356,7 +356,7 @@ int main(int argc, char **argv)
 	bool inherited_stdio=false;
 	// A program started by another one carries the command line and the directory its parent chose.
 	std::optional<std::string> command_line_text, directory_text, app_user_model_id, activation_uri;
-	int environment_fd=-1,suspended_fd=-1,inherit_fd=-1,handle_channel_fd=-1,guest_error_fd=2;
+	int environment_fd=-1,suspended_fd=-1,inherit_fd=-1,startup_fd=-1,handle_channel_fd=-1,guest_error_fd=2;
 	bool elevated=false,noninteractive=false;
 	std::string parent_identity;
 	for (bool more=run_process;more && argc>first_file;) {
@@ -382,6 +382,7 @@ int main(int argc, char **argv)
 			::fcntl(suspended_fd,F_SETFD,FD_CLOEXEC);
 		}
 		else if (option.starts_with("--inherit-fd=")) inherit_fd=std::atoi(std::string(option.substr(13)).c_str());
+		else if (option.starts_with("--startup-fd=")) startup_fd=std::atoi(std::string(option.substr(13)).c_str());
 		else if (option.starts_with("--handle-channel-fd=")) handle_channel_fd=std::atoi(std::string(option.substr(20)).c_str());
 		else if (option.starts_with("--host-broker-fd=")) raven::adopt_host_broker(std::atoi(std::string(option.substr(17)).c_str()));
 		// Memory the program starting the runtime shares with the Windows program, which maps it through ravenhost.dll's RavenLinkMap.
@@ -545,18 +546,27 @@ int main(int argc, char **argv)
 							for (const char *program : {"cmd.exe", "msiexec.exe", "regsvr32.exe", "control.exe", "raven-picker.exe", "dism.exe", "fondue.exe", "regedit.exe", "mscoree.dll", "riched20.dll",
 									"msftedit.dll", "l_intl.nls", "find.exe", "findstr.exe", "more.com", "sort.exe", "where.exe", "xcopy.exe", "attrib.exe",
 									"timeout.exe", "choice.exe", "whoami.exe", "hostname.exe", "tasklist.exe", "taskkill.exe", "reg.exe", "rundll32.exe", "cscript.exe",
-									"wscript.exe"}) {
+									"wscript.exe", "hh.exe", "mshta.exe", "sc.exe", "net.exe", "net1.exe", "netsh.exe", "icacls.exe", "cacls.exe",
+									"schtasks.exe", "wmic.exe", "ping.exe", "ipconfig.exe", "shutdown.exe", "expand.exe",
+									"notepad.exe", "explorer.exe", "winver.exe", "systeminfo.exe", "wusa.exe"}) {
 								std::error_code error;
-								// The 64-bit Registry Editor lives in the Windows folder itself.
-								const bool windows_folder = std::string_view(program) == "regedit.exe" && std::string_view(folder) == "system32";
-								const auto source_file = from / program,
-									target = windows_folder ? prefix.root() / "drive_c" / "windows" / program : prefix.root() / "drive_c" / "windows" / folder / program;
+								// The 64-bit Registry Editor, help viewer and Explorer live in the Windows folder itself, and Notepad there as well.
+								const std::string_view name(program);
+								const bool notepad = name == "notepad.exe", wide = std::string_view(folder) == "system32";
+								const bool windows_folder = wide && (name == "regedit.exe" || name == "hh.exe" || name == "explorer.exe");
+								const auto source_file = from / program, windows = prefix.root() / "drive_c" / "windows";
 								if (!std::filesystem::exists(source_file, error))
 									continue;
-								if (std::filesystem::exists(target, error) && std::filesystem::file_size(target, error) == std::filesystem::file_size(source_file, error) &&
-									std::filesystem::last_write_time(target, error) >= std::filesystem::last_write_time(source_file, error))
-									continue;
-								std::filesystem::copy_file(source_file, target, std::filesystem::copy_options::overwrite_existing, error);
+								const auto put_back = [&](const std::filesystem::path &target) {
+									if (std::filesystem::exists(target, error) && std::filesystem::file_size(target, error) == std::filesystem::file_size(source_file, error) &&
+										std::filesystem::last_write_time(target, error) >= std::filesystem::last_write_time(source_file, error))
+										return;
+									std::filesystem::copy_file(source_file, target, std::filesystem::copy_options::overwrite_existing, error);
+								};
+								if (windows_folder || (notepad && wide))
+									put_back(windows / program);
+								if (!windows_folder)
+									put_back(windows / folder / program);
 							}
 						// The Linux programs the prefix exposes, each a bridge in C:\Program Files\Raven\Host; a bridge no longer exposed goes.
 						{
@@ -847,6 +857,10 @@ int main(int argc, char **argv)
 								if (!selected)
 									selected = find_file(folder, name);
 						}
+						if (!selected && std::find(std::begin(raven::versioned_components), std::end(raven::versioned_components), name) !=
+							std::end(raven::versioned_components))
+							if (const auto component = component_directory / name; std::filesystem::exists(component))
+								return read_module(component.c_str());
 						if (!selected)
 							return std::nullopt;
 						return read_module(selected->c_str());
@@ -1044,17 +1058,20 @@ int main(int argc, char **argv)
 						if (app_user_model_id) launch->app_user_model_id=raven::from_utf8(*app_user_model_id);
 						if (activation_uri) launch->activation_uri=raven::from_utf8(*activation_uri);
 						if (handle_channel_fd>=0) raven::set_parent_channel(handle_channel_fd);
-						if (inherit_fd>=0) {
-							// The handles the creator passed on arrive as descriptors, described in an anonymous file.
+						// What the creator passes on arrives in anonymous files.
+						const auto passed=[](int descriptor) {
 							std::vector<uint8_t> bytes;
 							uint8_t chunk[4096];
-							for (ssize_t count;(count=::read(inherit_fd,chunk,sizeof(chunk)))!=0;) {
+							for (ssize_t count;(count=::read(descriptor,chunk,sizeof(chunk)))!=0;) {
 								if (count<0) { if (errno==EINTR) continue; break; }
 								bytes.insert(bytes.end(),chunk,chunk+count);
 							}
-							::close(inherit_fd);
-							launch->inherited=raven::parse_inherited(bytes);
-						}
+							::close(descriptor);
+							return bytes;
+						};
+						// The handles arrive as descriptors, which their file describes.
+						if (inherit_fd>=0) launch->inherited=raven::parse_inherited(passed(inherit_fd));
+						if (startup_fd>=0) launch->startup=raven::parse_startup(passed(startup_fd));
 						if (environment_fd>=0) {
 							// The parent's environment block arrives in an anonymous file as UTF-16.
 							std::string bytes;

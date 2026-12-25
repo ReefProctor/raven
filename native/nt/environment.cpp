@@ -1,9 +1,12 @@
 #include "environment.h"
 #include "nls.h"
 #include "kernel_context.h"
+#include "locales.h"
+#include "text.h"
 
 #include <array>
 #include <atomic>
+#include <cstring>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -102,6 +105,28 @@ uint64_t shared_tick_count()
 	return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+// What the page says of the processor: the answer of IsProcessorFeaturePresent for each feature (ProcessorFeatures) and the state an
+// extended CONTEXT carries (XState): the components, the size of their XSAVE area and the place and size of each.
+static void store_processor(uint8_t *page, const ProcessorProfile &processor)
+{
+	for (uint32_t number = 0; number < 64; ++number)
+		page[0x274 + number] = processor.feature_present(number);
+	if (!processor.xcr0)
+		return;
+	const uint64_t enabled = processor.context_components();
+	uint32_t size = 576;
+	for (size_t index = 0; index < processor.components.size(); ++index) {
+		if (!(enabled >> index & 1))
+			continue;
+		const auto &component = processor.components[index];
+		std::memcpy(page + 0x3f0 + index * 8, &component.offset, 4);
+		std::memcpy(page + 0x3f4 + index * 8, &component.size, 4);
+		size = std::max(size, component.offset + component.size);
+	}
+	std::memcpy(page + 0x3d8, &enabled, 8);
+	std::memcpy(page + 0x3e8, &size, 4);
+}
+
 static void map_shared_user_data(NativeProcess &process)
 {
 	try {
@@ -130,6 +155,7 @@ static void map_shared_user_data(NativeProcess &process)
 	const uint64_t base = shared_user_data;
 	field(process, base + 0x04, 0x01000000, 4);
 	store_clocks(page);
+	store_processor(page, process.processor());
 	field(process, base + 0x2c, 0x14c, 2);
 	field(process, base + 0x2e, 0x8664, 2);
 	const std::u16string_view root = u"C:\\Windows";
@@ -188,6 +214,7 @@ NativeEnvironment::NativeEnvironment(NativeProcess &process, uint64_t image_base
 		field(process, thread_block + 0x30, thread_block, 8);
 		field(process, thread_block + 0x40, process_id, 8);
 		field(process, thread_block + 0x48, thread_id, 8);
+		field(process, thread_block + locale_offset(), user_locale().id, 4);
 		field(process, thread_block + 0x60, process_block, 8);
 		field(process, process_block + 0x10, image_base, 8);
 		// How long a thread waits for a critical section before the runtime library reports a deadlock: thirty days, relative, in units of 100 ns.
@@ -233,6 +260,7 @@ uint64_t NativeEnvironment::create_thread_block(uint64_t stack_base, uint64_t st
 			field(process, block + 0x18, block, 4);
 			field(process, block + 0x20, value(process, thread_block + 0x20), 4);
 			field(process, block + 0x24, thread_id, 4);
+			field(process, block + locale_offset(), user_locale().id, 4);
 			field(process, block + 0x30, process_block, 4);
 		} catch (...) {
 			process.unmap_memory(block);
@@ -253,6 +281,7 @@ uint64_t NativeEnvironment::create_thread_block(uint64_t stack_base, uint64_t st
 		field(process, teb + 0x30, teb, 8);
 		field(process, teb + 0x40, value(process, thread_block + 0x40), 8);
 		field(process, teb + 0x48, thread_id, 8);
+		field(process, teb + locale_offset(), user_locale().id, 4);
 		field(process, teb + 0x60, process_block, 8);
 	} catch (...) {
 		process.unmap_memory(teb);
@@ -271,7 +300,10 @@ void NativeEnvironment::release_thread_block(uint64_t teb)
 		throw std::runtime_error("the current native thread block cannot be released");
 	{
 		std::lock_guard lock(thread_ids_lock);
-		thread_ids.erase(teb);
+		if (const auto known = thread_ids.find(teb); known != thread_ids.end()) {
+			interface_languages().set_thread(known->second, {});
+			thread_ids.erase(known);
+		}
 	}
 	process.unmap_memory(teb);
 }
@@ -295,6 +327,7 @@ void NativeEnvironment::x86_constructor(uint64_t image_base, uint32_t process_id
 		field(process, thread_block + 0x18, thread_block, 4);
 		field(process, thread_block + 0x20, process_id, 4);
 		field(process, thread_block + 0x24, thread_id, 4);
+		field(process, thread_block + locale_offset(), user_locale().id, 4);
 		thread_ids[thread_block] = thread_id;
 		field(process, thread_block + 0x30, process_block, 4);
 		field(process, process_block + 0x08, image_base, 4);
@@ -346,6 +379,23 @@ void NativeEnvironment::set_last_error(uint32_t error)
 {
 	require_current();
 	field(process, block() + last_error_offset(), error, 4);
+}
+
+size_t NativeEnvironment::locale_offset() const
+{
+	return process.mode() == NativeMode::x86 ? 0xc4 : 0x108;
+}
+
+uint32_t NativeEnvironment::thread_locale() const
+{
+	require_current();
+	return uint32_t(value(process, block() + locale_offset()));
+}
+
+void NativeEnvironment::set_thread_locale(uint32_t locale)
+{
+	require_current();
+	field(process, block() + locale_offset(), locale, 4);
 }
 
 std::optional<uint32_t> NativeEnvironment::own_last_error() const
@@ -439,8 +489,8 @@ void NativeEnvironment::prepare_parameters_x86(const NativeLaunch &launch,std::a
 	if (title.size()>32766 || title.find(u'\0')!=title.npos || launch.startup.runtime_data.size()>65535)
 		throw std::runtime_error("native startup title or runtime data exceeds its ABI bound");
 	// Normalized x86 RTL_USER_PROCESS_PARAMETERS. Empty fields do not grant host resources.
-	const auto ansi=encode_ansi(launch.command_line,launch.ansi_code_page);
-	const auto ansi_title=encode_ansi(title,launch.ansi_code_page);
+	const auto ansi=encode_ansi(launch.command_line,system_ansi_page());
+	const auto ansi_title=encode_ansi(title,system_ansi_page());
 	const size_t length=0x400+(launch.image_path.size()+1+launch.command_line.size()+1+title.size()+1)*2+
 		4+ansi.size()+1+ansi_title.size()+1+1+launch.startup.runtime_data.size()+7+68;
 	const size_t capacity=(length+4095)&~size_t(4095);
@@ -490,8 +540,8 @@ void NativeEnvironment::prepare_parameters_x86(const NativeLaunch &launch,std::a
 		process.write_memory(address,bytes);
 		field(process,process_block+0x10,address,4);
 		command_line_ansi=address+command_offset;
-		ansi_code_page=launch.ansi_code_page;
 		startup_info_ansi=address+startup_offset;
+		if ((launch.startup.flags&1) && launch.startup.show_window<10) default_show=launch.startup.show_window;
 	} catch (...) {
 		process.unmap_memory(address);
 		throw;
@@ -514,8 +564,8 @@ void NativeEnvironment::prepare_parameters(const NativeLaunch &launch,std::array
 	if (title.size()>32766 || title.find(u'\0')!=title.npos || launch.startup.runtime_data.size()>65535)
 		throw std::runtime_error("native startup title or runtime data exceeds its ABI bound");
 	// Normalized x64 RTL_USER_PROCESS_PARAMETERS. Empty fields do not grant host resources.
-	const auto ansi=encode_ansi(launch.command_line,launch.ansi_code_page);
-	const auto ansi_title=encode_ansi(title,launch.ansi_code_page);
+	const auto ansi=encode_ansi(launch.command_line,system_ansi_page());
+	const auto ansi_title=encode_ansi(title,system_ansi_page());
 	const size_t length=0x400+(launch.image_path.size()+1+launch.command_line.size()+1+title.size()+1)*2+
 		4+ansi.size()+1+ansi_title.size()+1+1+launch.startup.runtime_data.size()+7+104;
 	const size_t capacity=(length+4095)&~size_t(4095);
@@ -564,8 +614,8 @@ void NativeEnvironment::prepare_parameters(const NativeLaunch &launch,std::array
 		process.write_memory(address,bytes);
 		field(process,process_block+0x20,address,8);
 		command_line_ansi=address+command_offset;
-		ansi_code_page=launch.ansi_code_page;
 		startup_info_ansi=address+startup_offset;
+		if ((launch.startup.flags&1) && launch.startup.show_window<10) default_show=launch.startup.show_window;
 	} catch (...) {
 		process.unmap_memory(address);
 		throw;
@@ -595,7 +645,7 @@ bool NativeEnvironment::dispatch(std::string_view name)
 		require_current();
 		process.api_arguments(0);
 		if (!command_line_ansi) throw std::runtime_error("native ANSI process parameters are not initialized");
-		process.return_api(name=="GetCommandLineA" ? command_line_ansi : ansi_code_page);
+		process.return_api(name=="GetCommandLineA" ? command_line_ansi : system_ansi_page());
 		return true;
 	}
 	if (name=="GetCommandLineW") {

@@ -998,60 +998,7 @@ CRT void *tmpfile(void)
 	return stream;
 }
 
-/* ---- formatted input and positional output ---- */
-
-CRT int __stdio_common_vsscanf(unsigned long long options, const char *input, size_t count, const char *format, void *locale, va_list arguments);
-
-/* A scanf from a stream reads one line and scans it; programs read records line by line this way. The secure option (fscanf_s) gives
- * each string its buffer size.
- * shortcut: what the format leaves of the line is lost, and a blank line reads as the end; push the rest back when a program needs it. */
-CRT int __stdio_common_vfscanf(unsigned long long options, void *stream, const char *format, void *locale, va_list arguments)
-{
-	char line[4096];
-	if (!fgets(line, sizeof line, stream))
-		return -1;
-	return __stdio_common_vsscanf(options, line, (size_t)-1, format, locale, arguments);
-}
-
-#define SCANF_SECURE 1ULL
-int scan_narrow_text(const char *input, const char *format, va_list arguments, int secure);
-int scan_wide_text(const wchar_t *input, const wchar_t *format, va_list arguments, int secure);
-
-CRT int __stdio_common_vfwscanf(unsigned long long options, void *stream, const wchar_t *format, void *locale, va_list arguments)
-{
-	wchar_t line[4096];
-	if (!fgetws(line, sizeof line / sizeof *line, stream))
-		return -1;
-	return scan_wide_text(line, format, arguments, options & SCANF_SECURE);
-}
-
-CRT int __stdio_common_vsscanf(unsigned long long options, const char *input, size_t count, const char *format, void *locale, va_list arguments)
-{
-	if (count == (size_t)-1 || !input)
-		return scan_narrow_text(input, format, arguments, options & SCANF_SECURE);
-	char *copy = malloc(count + 1);
-	if (!copy)
-		return -1;
-	memcpy(copy, input, count);
-	copy[count] = 0;
-	const int result = scan_narrow_text(copy, format, arguments, options & SCANF_SECURE);
-	free(copy);
-	return result;
-}
-
-CRT int __stdio_common_vswscanf(unsigned long long options, const wchar_t *input, size_t count, const wchar_t *format, void *locale, va_list arguments)
-{
-	if (count == (size_t)-1 || !input)
-		return scan_wide_text(input, format, arguments, options & SCANF_SECURE);
-	wchar_t *copy = malloc((count + 1) * sizeof(wchar_t));
-	if (!copy)
-		return -1;
-	memcpy(copy, input, count * sizeof(wchar_t));
-	copy[count] = 0;
-	const int result = scan_wide_text(copy, format, arguments, options & SCANF_SECURE);
-	free(copy);
-	return result;
-}
+/* ---- positional output ---- */
 
 /* The positional forms take the same formats; format reads the arguments a format names by position ("%2$s"). */
 CRT int __stdio_common_vsprintf_p(unsigned long long options, char *buffer, size_t count, const char *text, void *locale, va_list arguments)
@@ -1187,8 +1134,6 @@ CRT int getenv_s(size_t *length, char *buffer, size_t size, const char *name)
 	return 0;
 }
 
-static wchar_t **wide_environment;
-
 CRT int _initialize_wide_environment(void)
 {
 	LPWCH block = GetEnvironmentStringsW(), at;
@@ -1268,8 +1213,8 @@ CRT void _register_thread_local_exe_atexit_callback(void *callback) {}
 
 /* ---- locales ---- */
 
-/* Every locale is the C locale with the ANSI code page here, so a created locale is one shared object that formats as the default. */
-static struct { int code_page; } shared_locale = {1252};
+/* Every locale is the C locale with the ANSI code page here, which zero stands for, so a created locale is one shared object. */
+static struct { int code_page; } shared_locale = {0};
 
 CRT void *_create_locale(int category, const char *name) { return &shared_locale; }
 CRT void *_wcreate_locale(int category, const wchar_t *name) { return &shared_locale; }
@@ -1721,130 +1666,159 @@ static int bounded_result(size_t *converted, size_t length, size_t size, size_t 
 	return result;
 }
 
+/* The bytes the character at the start of a text takes in the ANSI code page, without going past the end of the text. */
+static size_t narrow_width(const char *text)
+{
+	const unsigned char lead = (unsigned char)text[0];
+	size_t width = lead < 0x80 ? 1 : GetACP() == CP_UTF8 ? lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4 : IsDBCSLeadByte(lead) ? 2 : 1;
+	for (size_t index = 1; index < width; ++index)
+		if (!text[index])
+			return index;
+	return width;
+}
+
+/* Converts whole characters while no more than `limit` units are made of them, and keeps those that fit in front of a terminator. Tells the
+ * units made, or -1 for a character that is none and that there is room for, and where in the source the kept ones end. */
+static size_t widen_units(wchar_t *to, size_t size, const char *text, size_t limit, size_t *taken)
+{
+	size_t made = 0;
+	const char *at = text;
+	*taken = 0;
+	to[0] = 0;
+	while (made < limit && *at) {
+		wchar_t units[2];
+		const size_t width = narrow_width(at);
+		const int count = (unsigned char)*at < 0x80 ? (units[0] = *at, 1) :
+			MultiByteToWideChar(CP_ACP, width > 1 ? MB_ERR_INVALID_CHARS : 0, at, (int)width, units, 2);
+		if (count <= 0)
+			return made + 1 < size ? (size_t)-1 : made + 1;
+		if (made + (size_t)count > limit)
+			break;
+		at += width;
+		if (made + (size_t)count < size) {
+			memcpy(to + made, units, (size_t)count * sizeof(wchar_t));
+			to[made + (size_t)count] = 0;
+			*taken = (size_t)(at - text);
+		}
+		made += (size_t)count;
+	}
+	return made;
+}
+
+static size_t narrow_units(char *to, size_t size, const wchar_t *text, size_t limit, size_t *taken)
+{
+	size_t made = 0;
+	const wchar_t *at = text;
+	*taken = 0;
+	to[0] = 0;
+	while (made < limit && *at) {
+		char bytes[8];
+		BOOL lost = FALSE;
+		const BOOL plain = *at < 0x80, unicode = !plain && GetACP() == CP_UTF8;
+		const int width = at[0] >= 0xd800 && at[0] < 0xdc00 && at[1] >= 0xdc00 && at[1] < 0xe000 ? 2 : 1;
+		const int count = plain ? (bytes[0] = (char)*at, 1) : WideCharToMultiByte(CP_ACP, 0, at, width, bytes, sizeof bytes, NULL, unicode ? NULL : &lost);
+		if (count <= 0 || lost)
+			return made + 1 < size ? (size_t)-1 : made + 1;
+		if (made + (size_t)count > limit)
+			break;
+		at += width;
+		if (made + (size_t)count < size) {
+			memcpy(to + made, bytes, (size_t)count);
+			to[made + (size_t)count] = 0;
+			*taken = (size_t)(at - text);
+		}
+		made += (size_t)count;
+	}
+	return made;
+}
+
+/* What mbstowcs_s, wcstombs_s and their restartable forms do alike; `taken` hears how much of the source was kept. */
+#define CONVERT(name, unit_to, unit_from, convert, measure) \
+	static int name(size_t *converted, unit_to *to, size_t size, const unit_from *text, size_t count, size_t *taken) \
+	{ \
+		size_t kept = 0; \
+		*taken = 0; \
+		if (converted) \
+			*converted = 0; \
+		if (!text || (!to && size) || (to && !size)) { \
+			if (to && size) \
+				to[0] = 0; \
+			set_errno(22); \
+			return 22; \
+		} \
+		if (!to) { \
+			const int needed = measure; \
+			if (needed <= 0) { \
+				set_errno(42); \
+				return 42; \
+			} \
+			if (converted) \
+				*converted = (size_t)needed; \
+			return 0; \
+		} \
+		/* Only what count and the destination keep is read and converted. */ \
+		const size_t made = convert(to, size, text, count < size ? count : size, taken); \
+		const int result = made == (size_t)-1 ? 42 : bounded_result(NULL, made, size, count, &kept); \
+		if (result && result != 80) { \
+			to[0] = 0; \
+			set_errno(result); \
+			return result; \
+		} \
+		if (result) { \
+			/* The characters kept may end before the last unit there is room for. */ \
+			kept = 0; \
+			while (kept < size - 1 && kept < made && to[kept]) \
+				++kept; \
+		} \
+		to[kept] = 0; \
+		if (converted) \
+			*converted = kept + 1; \
+		return result; \
+	}
+
+static int measured_loss(const wchar_t *text)
+{
+	BOOL lost = FALSE;
+	const int needed = WideCharToMultiByte(CP_ACP, 0, text, -1, NULL, 0, NULL, GetACP() == CP_UTF8 ? NULL : &lost);
+	return lost ? 0 : needed;
+}
+
+CONVERT(widen_bounded, wchar_t, char, widen_units, MultiByteToWideChar(CP_ACP, 0, text, -1, NULL, 0))
+CONVERT(narrow_bounded, char, wchar_t, narrow_units, measured_loss(text))
+
 CRT int mbstowcs_s(size_t *converted, wchar_t *to, size_t size, const char *text, size_t count)
 {
-	size_t kept;
-	if (converted)
-		*converted = 0;
-	if (!text || (!to && size) || (to && !size)) {
-		if (to && size)
-			to[0] = 0;
-		set_errno(22);
-		return 22;
-	}
-	if (!to) {
-		const int needed = MultiByteToWideChar(CP_ACP, 0, text, -1, NULL, 0);
-		if (needed <= 0) {
-			set_errno(42);
-			return 42;
-		}
-		if (converted)
-			*converted = (size_t)needed;
-		return 0;
-	}
-	/* Only what count and the destination keep is read and converted.
-	 * shortcut: one byte a character, as in Raven's code page 1252; count characters when Raven uses a multibyte one. */
-	const int result = bounded_result(NULL, strnlen(text, count < size ? count : size), size, count, &kept);
-	if (result == 34) {
-		to[0] = 0;
-		set_errno(34);
-		return 34;
-	}
-	if (kept && MultiByteToWideChar(CP_ACP, 0, text, (int)kept, to, (int)kept) != (int)kept) {
-		to[0] = 0;
-		set_errno(42);
-		return 42;
-	}
-	to[kept] = 0;
-	if (converted)
-		*converted = kept + 1;
-	return result;
+	size_t taken;
+	return widen_bounded(converted, to, size, text, count, &taken);
 }
 
 CRT int wcstombs_s(size_t *converted, char *to, size_t size, const wchar_t *text, size_t count)
 {
-	BOOL lost = FALSE;
-	size_t kept;
-	if (converted)
-		*converted = 0;
-	if (!text || (!to && size) || (to && !size)) {
-		if (to && size)
-			to[0] = 0;
-		set_errno(22);
-		return 22;
-	}
-	if (!to) {
-		const int needed = WideCharToMultiByte(CP_ACP, 0, text, -1, NULL, 0, NULL, &lost);
-		if (needed <= 0 || lost) {
-			set_errno(42);
-			return 42;
-		}
-		if (converted)
-			*converted = (size_t)needed;
-		return 0;
-	}
-	/* Only what count and the destination keep is read and converted, so a character the code page lacks after it does not fail the call.
-	 * shortcut: one byte a character, as in Raven's code page 1252; measure in bytes when Raven uses a multibyte one. */
-	const int result = bounded_result(NULL, wcsnlen(text, count < size ? count : size), size, count, &kept);
-	if (result == 34) {
-		to[0] = 0;
-		set_errno(34);
-		return 34;
-	}
-	if (kept && (WideCharToMultiByte(CP_ACP, 0, text, (int)kept, to, (int)kept, NULL, &lost) != (int)kept || lost)) {
-		to[0] = 0;
-		set_errno(42);
-		return 42;
-	}
-	to[kept] = 0;
-	if (converted)
-		*converted = kept + 1;
-	return result;
+	size_t taken;
+	return narrow_bounded(converted, to, size, text, count, &taken);
 }
 
-/* The restartable forms convert as mbstowcs_s and wcstombs_s do, then move the source past what they converted, to NULL when they
- * converted its terminator too; a count that ends the conversion leaves the source at what is left. The source moves one unit for each
- * unit stored, as those two convert one byte for each character.
- * shortcut: with a multibyte code page (UTF-8, double-byte), mbstowcs_s and wcstombs_s, and so these, fail with EILSEQ on a multibyte
- * character; count source units apart when Raven uses such a code page. */
-CRT int mbsrtowcs_s(size_t *converted, wchar_t *to, size_t size, const char **from, size_t count, void *state)
-{
-	size_t done = 0;
-	if (converted)
-		*converted = 0;
-	if (!from) {
-		if (to && size)
-			to[0] = 0;
-		set_errno(22);
-		return 22;
+/* The restartable forms convert as those do, then move the source past what they converted, to NULL when they converted its terminator
+ * too; a count that ends the conversion leaves the source at what is left. */
+#define CONVERT_ON(name, unit_to, unit_from, convert) \
+	CRT int name(size_t *converted, unit_to *to, size_t size, const unit_from **from, size_t count, void *state) \
+	{ \
+		size_t done = 0, taken = 0; \
+		if (converted) \
+			*converted = 0; \
+		if (!from) { \
+			if (to && size) \
+				to[0] = 0; \
+			set_errno(22); \
+			return 22; \
+		} \
+		const int result = convert(&done, to, size, *from, count, &taken); \
+		if (converted) \
+			*converted = result == 42 ? (size_t)-1 : done; \
+		if ((!result || result == 80) && to && done) \
+			*from = count > done - 1 && !(*from)[taken] ? NULL : *from + taken; \
+		return result; \
 	}
-	const int result = mbstowcs_s(&done, to, size, *from, count);
-	if (converted)
-		*converted = result == 42 ? (size_t)-1 : done;
-	if ((!result || result == 80) && to && done) {
-		const size_t kept = done - 1;
-		*from = count > kept && !(*from)[kept] ? NULL : *from + kept;
-	}
-	return result;
-}
 
-CRT int wcsrtombs_s(size_t *converted, char *to, size_t size, const wchar_t **from, size_t count, void *state)
-{
-	size_t done = 0;
-	if (converted)
-		*converted = 0;
-	if (!from) {
-		if (to && size)
-			to[0] = 0;
-		set_errno(22);
-		return 22;
-	}
-	const int result = wcstombs_s(&done, to, size, *from, count);
-	if (converted)
-		*converted = result == 42 ? (size_t)-1 : done;
-	if ((!result || result == 80) && to && done) {
-		const size_t kept = done - 1;
-		*from = count > kept && !(*from)[kept] ? NULL : *from + kept;
-	}
-	return result;
-}
+CONVERT_ON(mbsrtowcs_s, wchar_t, char, widen_bounded)
+CONVERT_ON(wcsrtombs_s, char, wchar_t, narrow_bounded)

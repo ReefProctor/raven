@@ -1,5 +1,7 @@
 #pragma once
 
+#include "processor_fault.h"
+#include "processor_profile.h"
 #include "pe/loaded_image.h"
 #include "pe/module_set.h"
 
@@ -29,6 +31,8 @@ struct NativeResult {
 	int signal_code = 0;
 	uint32_t exception_flags = 0;
 	std::vector<uint64_t> exception_information{};
+	// For a stop at a fault: what the processor found wrong.
+	ProcessorFault fault{};
 };
 
 struct NativeContext {
@@ -88,6 +92,8 @@ public:
 	NativeResult call(uint64_t address, std::span<const uint64_t> arguments, std::chrono::milliseconds timeout);
 	NativeResult callback(uint64_t address, std::span<const uint64_t> arguments, std::chrono::milliseconds timeout);
 	NativeResult resume(std::chrono::milliseconds timeout);
+	// What the processor offers this guest.
+	const ProcessorProfile &processor() const;
 	NativeContext context() const;
 	void set_context(const NativeContext &context);
 	std::vector<uint8_t> read_memory(uint64_t address, size_t size) const;

@@ -57,5 +57,9 @@ BOOL show_dialog(HWND owner, DialogState *state);
 enum { ICON_FOLDER, ICON_FILE, ICON_DRIVE, ICON_COMPUTER, ICON_STAR, ICON_COUNT };
 
 HIMAGELIST system_icons(BOOL small);
+/* A copy of one of those pictures, which the caller destroys. */
+HICON system_icon(int picture, BOOL small);
 /* ExtractIconEx, called from within the component that exports it. */
 UINT shell_icons(LPCWSTR file, int index, HICON *large, HICON *small, UINT count);
+/* The SFGAO_* values of a file or folder among those wanted; none when it does not exist. */
+ULONG attributes_of_path(const WCHAR *path, ULONG wanted);

@@ -25,10 +25,14 @@ struct NativeStartup {
 	std::vector<uint8_t> runtime_data;
 };
 
+// What a program tells the one it starts about how to begin, without the title, as bytes for the runtime that runs it.
+std::vector<uint8_t> serialize_startup(const NativeStartup &startup);
+// The default for bytes that are not such a description.
+NativeStartup parse_startup(std::span<const uint8_t> bytes);
+
 struct NativeLaunch {
 	std::u16string image_path;
 	std::u16string command_line;
-	uint32_t ansi_code_page = 1252;
 	NativeStartup startup{};
 	std::array<int,3> standard_fds{-1,-1,-1};
 	// The current directory the program starts in; empty for the default.
@@ -55,11 +59,16 @@ public:
 	uint64_t command_line() const { return command_line_ansi; }
 	uint32_t last_error() const;
 	void set_last_error(uint32_t error);
+	// The locale of the current guest thread, which its block holds.
+	uint32_t thread_locale() const;
+	void set_thread_locale(uint32_t locale);
 	uint64_t prepare_heaps();
 	void publish_process_heap(uint64_t heap);
 	// The heap the PEB names: the one published above, or the handle every 32-bit program has.
 	uint64_t process_heap() const;
 	static constexpr uint32_t x86_process_heap = 0x00150000;
+	// The show command SW_SHOWDEFAULT stands for: the one the creator of the process asked for, or SW_SHOWNORMAL.
+	uint32_t show_default() const { return default_show; }
 	void prepare_parameters(const NativeLaunch &launch,
 		std::array<uint64_t,3> standard_handles={UINT64_MAX,UINT64_MAX,UINT64_MAX});
 	// Per-thread TEB for guest threads beyond the first (x64). The block is not current until set_current names it.
@@ -103,11 +112,12 @@ private:
 	uint64_t block() const { return current.environment == id ? current.block : thread_block; }
 	static inline thread_local uint64_t own_block = 0;
 	size_t last_error_offset() const;
+	size_t locale_offset() const;
 	uint64_t process_block = 0;
 	uint64_t heap_storage = 0;
 	uint64_t command_line_ansi = 0;
-	uint32_t ansi_code_page = 0;
 	uint64_t startup_info_ansi = 0;
+	uint32_t default_show = 1;
 	// The thread id of every block, which host threads read beside the turn as well.
 	mutable std::mutex thread_ids_lock;
 	std::map<uint64_t, uint32_t> thread_ids;

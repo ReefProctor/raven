@@ -55,10 +55,12 @@ def runtime_paths(build):
         raven-uianimation.dll ucrtbase.dll raven-rtl.dll raven-storage.dll
         msi.dll cabinet.dll sxs.dll rpcrt4.dll msxml3.dll atl100.dll oleaut32.dll
         libjpeg.dll libtiff.dll propsys.dll mlang.dll windowscodecs.dll gdiplus.dll
-        urlmon.dll riched20.dll msftedit.dll msvfw32.dll advpack.dll mspatcha.dll vbscript.dll scrrun.dll wshom.ocx jscript.dll raven-setupapi.dll xmllite.dll winsqlite3.dll raven-web.dll raven-appx.dll raven-wmi.dll raven-ieframe.dll raven-webengine.dll raven-twinapi.dll dcomp.dll
+        urlmon.dll riched20.dll msftedit.dll msvfw32.dll advpack.dll mspatcha.dll vbscript.dll scrrun.dll wshom.ocx jscript.dll msado15.dll raven-html.dll mshtml.dll raven-setupapi.dll xmllite.dll winsqlite3.dll raven-web.dll raven-appx.dll raven-wmi.dll raven-ieframe.dll raven-webengine.dll raven-twinapi.dll dcomp.dll
         coremessaging.dll icu.dll icuuc.dll icuin.dll bcp47langs.dll bcp47mrm.dll ninput.dll
         cmd.exe control.exe regedit.exe dism.exe fondue.exe msiexec.exe regsvr32.exe
-        find.exe findstr.exe more.com sort.exe where.exe xcopy.exe attrib.exe cscript.exe wscript.exe
+        find.exe findstr.exe more.com sort.exe where.exe xcopy.exe attrib.exe cscript.exe wscript.exe hh.exe mshta.exe
+        sc.exe net.exe net1.exe netsh.exe icacls.exe cacls.exe schtasks.exe wmic.exe ping.exe ipconfig.exe shutdown.exe expand.exe
+        notepad.exe explorer.exe winver.exe systeminfo.exe wusa.exe
         timeout.exe choice.exe whoami.exe hostname.exe tasklist.exe taskkill.exe reg.exe rundll32.exe
         mscoree.dll ucrtbase32.dll l_intl.nls dsound.dll raven-winmm.dll raven-msacm32.dll raven-ntdll.dll""".split()
     for root in (native, native / "x86"):
@@ -108,11 +110,12 @@ def cache_values(build):
 # The configured inputs whose source a release carries: the guest components built from upstream releases, and the Direct3D libraries
 # it ships, vkd3d-proton under the LGPL among them. Skia and libpng linked into the runtime, the fonts and SQLite come under permissive
 # terms whose notices LICENSES/ carries; the code signing roots are not shipped. microsoft-ui-xaml is MIT too: upstream's LICENSE and
-# NOTICE.md ship beside its binaries in raven-xaml. raven-rtl and the controls are built from this repository's own sources, which the
+# NOTICE.md ship beside its binaries in raven-xaml. Microsoft's C++ library is under Apache-2.0 with LLVM exceptions, and its license and
+# notices ship in raven-cxx. raven-rtl and the controls are built from this repository's own sources, which the
 # release carries as its source archive.
 def required_materials(cache):
     exempt = {"RAVEN_SQLITE_COMPONENT_DIR", "RAVEN_RTL_COMPONENT_PATH", "RAVEN_CONTROLS_COMPONENT_DIR", "RAVEN_CONTROLS32_COMPONENT_DIR",
-              "RAVEN_XAML_COMPONENT_DIR", "RAVEN_XAML32_COMPONENT_DIR"}
+              "RAVEN_XAML_COMPONENT_DIR", "RAVEN_XAML32_COMPONENT_DIR", "RAVEN_CXX_COMPONENT_DIR", "RAVEN_CXX32_COMPONENT_DIR"}
     keys = [key for key in cache if key.startswith("RAVEN_") and key not in exempt and
             ("COMPONENT_DIR" in key or key.endswith(("_COMPONENT_PATH", "_PE32_DIR", "_PE64_DIR")))]
     return {key for key in keys if cache[key] and not cache[key].endswith("-NOTFOUND")}
