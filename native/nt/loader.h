@@ -23,6 +23,8 @@ void register_image(NativeMemory &memory, const PEModule &module);
 void alias_api_sets(ModuleSet &modules);
 void forward_opengl_formats(ModuleSet &modules, PEModule &provider);
 std::optional<std::filesystem::path> graphics_component(std::string_view name, bool is_64);
+std::string system_library_name(std::string path);
+std::optional<std::filesystem::path> wrapped_graphics_component(const ModuleSet &modules, const std::string &name, bool is_64);
 std::optional<std::filesystem::path> configured_d3d_library(std::string_view name, bool is_64);
 void add_component_fallbacks(ModuleSet &modules);
 void load_initial_dependencies(ModuleSet &modules,

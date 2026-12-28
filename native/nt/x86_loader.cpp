@@ -129,7 +129,16 @@ PEModule *NativeX86Loader::bring(const std::string &requested)
 			modules.add_alias(name, host);
 		name = host;
 	}
-	if (const auto found = modules.all().find(name); found != modules.all().end())
+	const auto system = system_library_name(name);
+	if (!system.empty())
+		name = system;
+	std::optional<std::filesystem::path> component;
+	if (!system.empty() || ((library_flags & 0x1f00) == 0x800 && name.find_first_of("/\\:") == name.npos)) {
+		if (const auto fallback = modules.all().find("system32-" + name); fallback != modules.all().end())
+			return fallback->second.get();
+		component = wrapped_graphics_component(modules, name, false);
+	}
+	if (const auto found = modules.all().find(name); found != modules.all().end() && !component)
 		return found->second.get();
 	// A system library named by its path is the runtime's, as it is by its name; any library named by its path in the system directory is
 	// looked for as by its name, so a program that loads comctl32.dll from System32 gets the one the runtime has.
@@ -142,23 +151,16 @@ PEModule *NativeX86Loader::bring(const std::string &requested)
 			if (const auto here = path_key(name))
 				if (found->second->file.empty() ? path_key(base) == here : lowered(found->second->file.string()) == *here)
 					return found->second.get();
-		auto folder = name.substr(0, slash);
-		for (auto &character : folder)
-			if (character == '/')
-				character = '\\';
-		if (folder == "c:\\windows\\system32" || folder == "c:\\windows\\syswow64") {
-			if (const auto fallback = modules.all().find("system32-" + base); fallback != modules.all().end())
-				return fallback->second.get();
-			return bring(base);
-		}
-	}
-	if ((library_flags & 0x1f00) == 0x800) {
-		if (const auto fallback = modules.all().find("system32-" + name); fallback != modules.all().end())
-			return fallback->second.get();
 	}
 	std::string identity;
 	std::filesystem::path file;
-	auto bytes = read_library(name, identity, file);
+	std::optional<std::vector<uint8_t>> bytes;
+	if (component) {
+		identity = "system32-" + name;
+		bytes = read_all(*component);
+	} else {
+		bytes = read_library(name, identity, file);
+	}
 	if (!bytes) {
 		if (const auto fallback = modules.all().find("system32-" + name); fallback != modules.all().end())
 			return fallback->second.get();
@@ -252,6 +254,9 @@ std::optional<std::string> NativeX86Loader::path_key(const std::string &name) co
 
 uint64_t NativeX86Loader::find(const std::string &name) const
 {
+	if (const auto system = system_library_name(name); !system.empty())
+		if (const auto fallback = modules.all().find("system32-" + system); fallback != modules.all().end())
+			return fallback->second->loaded.base();
 	const auto key = path_key(name);
 	const auto found = key ? held.find(*key) : held.end();
 	return found == held.end() ? 0 : found->second.module->loaded.base();

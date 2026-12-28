@@ -4289,6 +4289,9 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	// A library named by its path is in the process when the module of that file name came from that file. The libraries Raven
 	// serves itself live in the system folder, where GetModuleFileName reports them.
 	module_api.set_path_lookup([&](const std::string &name) -> uint64_t {
+		if (const auto system = system_library_name(name); !system.empty())
+			if (const auto fallback = modules.all().find("system32-" + system); fallback != modules.all().end())
+				return fallback->second->loaded.base();
 		const auto slash = name.find_last_of("/\\");
 		auto identity = name.substr(slash == name.npos ? 0 : slash + 1);
 		for (auto &character : identity)
@@ -4338,7 +4341,12 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 				environment.set_last_error(87);
 				return 0;
 			}
-		if (name.find_first_of("/\\:") != name.npos) {
+		bool system_only = (flags & 0x1f00) == 0x800;
+		if (const auto system = system_library_name(name); !system.empty()) {
+			name = system;
+			system_only = true;
+		} else if (name.find_first_of("/\\:") != name.npos) {
+			system_only = false;
 			// A path names its module by file name; Windows system libraries are served natively wherever the path points.
 			const auto slash = name.find_last_of("/\\");
 			auto identity = name.substr(slash == name.npos ? 0 : slash + 1);
@@ -4347,32 +4355,18 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 					character = static_cast<char>(character + ('a' - 'A'));
 			if (identity.find('.') == identity.npos)
 				identity += ".dll";
-			// A library named by its path in the system directory is looked for as by its name, as Windows finds its own there.
-			auto folder = slash == name.npos ? std::string() : name.substr(0, slash);
-			for (auto &character : folder) {
-				if (character == '/')
-					character = '\\';
-				else if (character >= 'A' && character <= 'Z')
-					character = static_cast<char>(character + ('a' - 'A'));
-			}
-			const bool system_folder = folder == "c:\\windows\\system32" || folder == "c:\\windows\\syswow64";
-			if (system_folder && modules.all().contains("system32-" + identity)) {
-				name = "system32-" + identity;
-			} else {
-				if (!system_folder && (program_may_replace(identity) || !modules.all().contains(identity)) && apiset_host(identity).empty()) {
-					auto resolved = paths.resolve(from_utf8(name));
-					// A relative path that is not in the current directory is looked for below each folder of the search, as Windows does.
-					if ((!resolved || !resolved->exists) && has_launch && name.find(':') == name.npos && name[0] != '\\' && name[0] != '/')
-						resolved = paths.find_library(launch->image_path, from_utf8(name), true, flags);
-					if (!resolved || !resolved->exists || !std::filesystem::is_regular_file(resolved->host)) {
-						environment.set_last_error(126);
-						return 0;
-					}
-					// The file named now is the one to load, even where a library of the same name came from another folder before.
-					explicit_files.insert_or_assign(identity, resolved->host);
+			if ((program_may_replace(identity) || !modules.all().contains(identity)) && apiset_host(identity).empty()) {
+				auto resolved = paths.resolve(from_utf8(name));
+				// A relative path that is not in the current directory is looked for below each folder of the search, as Windows does.
+				if ((!resolved || !resolved->exists) && has_launch && name.find(':') == name.npos && name[0] != '\\' && name[0] != '/')
+					resolved = paths.find_library(launch->image_path, from_utf8(name), true, flags);
+				if (!resolved || !resolved->exists || !std::filesystem::is_regular_file(resolved->host)) {
+					environment.set_last_error(126);
+					return 0;
 				}
-				name = identity;
+				explicit_files.insert_or_assign(identity, resolved->host);
 			}
+			name = identity;
 		}
 		for (auto &character : name) {
 			if (static_cast<unsigned char>(character) > 127) {
@@ -4388,8 +4382,14 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 			name += ".dll";
 		if (const auto host = apiset_host(name); !host.empty())
 			name = host;
-		if ((flags & 0x1f00) == 0x800 && modules.all().contains("system32-" + name))
-			name = "system32-" + name;
+		std::optional<std::filesystem::path> system_component;
+		if (system_only) {
+			const auto fallback = "system32-" + name;
+			if (!modules.all().contains(fallback))
+				system_component = wrapped_graphics_component(modules, name, true);
+			if (system_component || modules.all().contains(fallback))
+				name = fallback;
+		}
 		// Steam's own steamclient64.dll, which the runtime puts where Proton puts it, runs as Proton runs it: mapped alone, since its
 		// imports name Steam's own libraries, and never started. The bridge component loaded after it makes its exports and entry point
 		// jump to the bridge's. A program's own steamclient64.dll (an emulator's, a server's) and a load that maps alone, as data or
@@ -4472,7 +4472,9 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 			}
 			std::optional<ModuleBytes> bytes;
 			std::filesystem::path origin;
-			if (const auto explicit_file = explicit_files.find(identity); explicit_file != explicit_files.end()) {
+			if (system_component && identity == name) {
+				bytes = ModuleBytes::map(*system_component);
+			} else if (const auto explicit_file = explicit_files.find(identity); explicit_file != explicit_files.end()) {
 				bytes = ModuleBytes::map(explicit_file->second);
 				origin = explicit_file->second;
 			} else {

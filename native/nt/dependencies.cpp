@@ -32,6 +32,34 @@ std::optional<std::filesystem::path> graphics_component(std::string_view name, b
 	return std::nullopt;
 }
 
+std::string system_library_name(std::string path)
+{
+	const auto slash = path.find_last_of("/\\");
+	if (slash == path.npos)
+		return {};
+	for (auto &character : path) {
+		if (character == '/')
+			character = '\\';
+		else if (character >= 'A' && character <= 'Z')
+			character = static_cast<char>(character + ('a' - 'A'));
+	}
+	const auto folder = std::string_view(path).substr(0, slash);
+	return folder == "c:\\windows\\system32" || folder == "c:\\windows\\syswow64" ? path.substr(slash + 1) : std::string();
+}
+
+std::optional<std::filesystem::path> wrapped_graphics_component(const ModuleSet &modules, const std::string &name, bool is_64)
+{
+	const auto loaded = modules.all().find(name);
+	if (loaded == modules.all().end() || !program_may_replace(name))
+		return std::nullopt;
+	const auto &module = *loaded->second;
+	const auto &file = module.file.empty() ? module.bytes.origin() : module.file;
+	if (file.empty())
+		return std::nullopt;
+	const auto component = graphics_component(name, is_64);
+	return component && *component != file ? component : std::nullopt;
+}
+
 void add_component_fallbacks(ModuleSet &modules)
 {
 	// Raven's d3d11.dll and dxgi.dll serve their creation functions and pass every other name to the library each is given.
