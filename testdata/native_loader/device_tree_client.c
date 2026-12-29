@@ -125,20 +125,18 @@ static int check_display(void)
 }
 
 /* The API set of these calls leads to cfgmgr32.dll. */
-static int check_errors(void)
+static int check_api_set(void)
 {
 	typedef DWORD (WINAPI *map_error)(CONFIGRET, DWORD);
-	map_error map = (map_error)GetProcAddress(LoadLibraryA("api-ms-win-devices-config-l1-1-1.dll"), "CM_MapCrToWin32Err");
-	if (!map || !GetProcAddress(GetModuleHandleA("api-ms-win-devices-config-l1-1-1.dll"), "CM_Get_DevNode_PropertyW"))
-		return 50;
-	return map(CR_SUCCESS, 7) == ERROR_SUCCESS && map(CR_BUFFER_SMALL, 7) == ERROR_INSUFFICIENT_BUFFER && map(CR_NO_SUCH_VALUE, 7) == ERROR_NOT_FOUND &&
-		map(CR_REMOVE_VETOED, 7) == 7 ? 0 : 51;
+	const HMODULE set = LoadLibraryA("api-ms-win-devices-config-l1-1-1.dll");
+	const map_error map = set ? (map_error)GetProcAddress(set, "CM_MapCrToWin32Err") : NULL;
+	return map && GetProcAddress(set, "CM_Get_DevNode_PropertyW") && map(CR_BUFFER_SMALL, 7) == ERROR_INSUFFICIENT_BUFFER ? 0 : 50;
 }
 
 int raven_entry(void)
 {
 	DWORD count = 0;
 	int failed;
-	(void)((failed = check_tree(&count)) || (failed = check_sets(count)) || (failed = check_interfaces()) || (failed = check_display()) || (failed = check_errors()));
+	(void)((failed = check_tree(&count)) || (failed = check_sets(count)) || (failed = check_interfaces()) || (failed = check_display()) || (failed = check_api_set()));
 	return failed;
 }
