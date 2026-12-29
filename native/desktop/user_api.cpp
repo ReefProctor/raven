@@ -415,58 +415,43 @@ void NativeWindows::register_api(ApiRegistry &registry)
 				call.fail(1400);
 				return;
 			}
-			if (page == 1 && usage == 6) {
-				raw_keyboard = flags & 1 ? RawKeyboard{} : RawKeyboard{true, (flags & 0x30) == 0x30, target};
-				continue;
+			const auto registration = flags & 1 ? RawRegistration{} : RawRegistration{true, flags, target};
+			if (page == 1 && usage == 6)
+				raw_keyboard = registration;
+			if (page == 1 && usage == 2) {
+				if (flags & 1)
+					raw_mouse = {{}, raw_mouse.relative};
+				else
+					raw_mouse.device = registration;
 			}
-			if (page != 1 || usage != 2)
-				continue;
-			if (flags & 1) {
-				raw_mouse = {false, false, raw_mouse.relative};
-				continue;
-			}
-			raw_mouse.registered = true;
-			raw_mouse.no_legacy = (flags & 0x30) == 0x30;
-			raw_mouse.target = target;
 		}
 		call.ret(1);
 	});
-	// The devices registered, each a RAWINPUTDEVICE; without a buffer or with one too small their number alone.
 	registry.add("GetRegisteredRawInputDevices", 3, [this](ApiCall &call) {
-		constexpr uint32_t error_insufficient_buffer = 122, error_invalid_parameter = 87, no_legacy = 0x30;
-		const size_t width = call.pointer_width(), size = width == 4 ? 12 : 16;
-		if (call.u32(2) != size || !call[1]) {
-			call.fail(error_invalid_parameter, UINT32_MAX);
+		const size_t size = 8 + call.pointer_width();
+		if (!call[1] || call.u32(2) != size || (call[0] & 3)) {
+			call.fail(87, UINT32_MAX);
 			return;
 		}
-		struct Device {
-			uint16_t usage;
-			uint32_t flags;
-			uint64_t target;
+		const uint32_t count = raw_mouse.device.registered + raw_keyboard.registered;
+		if (!call[0] || call.load<uint32_t>(call[1]) < count) {
+			call.store<uint32_t>(call[1], count);
+			call.fail(122, UINT32_MAX);
+			return;
+		}
+		auto entry = call[0];
+		const auto write = [&](uint16_t usage, const RawRegistration &device) {
+			if (!device.registered)
+				return;
+			call.store<uint16_t>(entry, 1);
+			call.store<uint16_t>(entry + 2, usage);
+			call.store<uint32_t>(entry + 4, device.flags);
+			call.store_pointer(entry + 8, device.target);
+			entry += size;
 		};
-		std::vector<Device> devices;
-		if (raw_mouse.registered)
-			devices.push_back({2, raw_mouse.no_legacy ? no_legacy : 0, raw_mouse.target});
-		if (raw_keyboard.registered)
-			devices.push_back({6, raw_keyboard.no_legacy ? no_legacy : 0, raw_keyboard.target});
-		const uint32_t room = call.load<uint32_t>(call[1]);
-		if (!call[0] || room < devices.size()) {
-			call.store<uint32_t>(call[1], uint32_t(devices.size()));
-			if (call[0])
-				call.fail(error_insufficient_buffer, UINT32_MAX);
-			else
-				call.ret(0);
-			return;
-		}
-		uint64_t at = call[0];
-		for (const auto &device : devices) {
-			call.store<uint16_t>(at, 1);
-			call.store<uint16_t>(at + 2, device.usage);
-			call.store<uint32_t>(at + 4, device.flags);
-			call.store_pointer(at + 8, device.target);
-			at += size;
-		}
-		call.ret(devices.size());
+		write(2, raw_mouse.device);
+		write(6, raw_keyboard);
+		call.ret(count);
 	});
 	registry.add("GetRawInputData", 5, [this](ApiCall &call) {
 		const size_t width = call.pointer_width(), header = width == 4 ? 16 : 24;

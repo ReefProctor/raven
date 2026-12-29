@@ -120,6 +120,7 @@ constexpr std::array shared_exports{
 	NativeX86System::Export{"user32.dll", "GetRawInputDeviceList", 3},
 	NativeX86System::Export{"user32.dll", "GetRawInputBuffer", 3}, NativeX86System::Export{"user32.dll", "GetRawInputData", 5},
 	NativeX86System::Export{"user32.dll", "RegisterRawInputDevices", 3},
+	NativeX86System::Export{"user32.dll", "GetRegisteredRawInputDevices", 3},
 	NativeX86System::Export{"user32.dll", "GetRawInputDeviceInfoA", 4}, NativeX86System::Export{"user32.dll", "GetRawInputDeviceInfoW", 4},
 	NativeX86System::Export{"user32.dll", "IsIconic", 1}, NativeX86System::Export{"user32.dll", "MonitorFromPoint", 3},
 	NativeX86System::Export{"user32.dll", "WindowFromPoint", 2}, NativeX86System::Export{"user32.dll", "ChildWindowFromPoint", 3},
