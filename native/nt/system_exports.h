@@ -54,8 +54,8 @@ inline constexpr std::string_view runtime_components[]{"msi.dll", "cabinet.dll",
 // Whether the runtime brings its own library of this name to every program: one of runtime_components, or the C runtime.
 bool runtime_brings(std::string_view dll);
 // The runtime's components that stand in for a library only when the program does not ship its own: the common controls, DirectSound,
-// DirectInput, the playing cards, the manager of scanners, the C++ libraries of Visual C++ 6, and ICU, whose releases
-// programs ship under the names Windows uses.
+// DirectInput, the playing cards, the manager of scanners, the C++ libraries of Visual C++ 6, and ICU, whose releases programs ship under
+// the names Windows uses.
 inline constexpr std::string_view fallback_components[]{"comctl32.dll", "dsound.dll", "dinput8.dll", "dinput.dll", "ctl3d32.dll", "cards.dll", "twain_32.dll", "twaindsm.dll",
 	"msvcp60.dll", "msvcirt.dll", "icuuc.dll", "icuin.dll"};
 // The DirectX libraries and C runtimes of one version, which programs ship or have the redistributable install: the runtime's answer when nobody did.
