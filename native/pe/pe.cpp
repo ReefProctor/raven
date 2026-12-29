@@ -1,5 +1,7 @@
 #include "pe.h"
 
+#include <algorithm>
+#include <cstring>
 #include <exception>
 #include <stdexcept>
 
@@ -135,18 +137,34 @@ std::vector<PEDelayImport> PEImage::delay_imports() const
 	return std::move(context.result);
 }
 
-std::vector<PEExport> PEImage::exports() const
+std::vector<PEExport> PEImage::exports(std::vector<std::pair<std::string_view, uint32_t>> *named_exports) const
 {
 	struct Context : Collector {
 		std::vector<PEExport> result;
+		std::vector<std::pair<std::string_view, uint32_t>> *index = nullptr;
 	} context;
+	context.index = named_exports;
+	// The directory says how many exports and names follow. A file whose counts exceed its size is refused by the reader below.
+	if (directories[0].address && directories[0].size >= 40) {
+		const auto header = file_span(directories[0].address, 40);
+		uint32_t count = 0, names = 0;
+		std::memcpy(&count, header.data() + 20, 4);
+		std::memcpy(&names, header.data() + 24, 4);
+		context.result.reserve(std::min<size_t>(count, bytes.size() / 4));
+		if (named_exports)
+			named_exports->reserve(std::min<size_t>(names, bytes.size() / 4));
+	}
 	const auto each = [](void *data, const raven_pe_export *found) {
 		auto &self = *static_cast<Context *>(data);
 		return self.run([&] { self.result.push_back({found->ordinal, found->address, {}, std::string(view(found->forwarder))}); });
 	};
 	const auto named = [](void *data, uint32_t index, raven_pe_text name) {
 		auto &self = *static_cast<Context *>(data);
-		return self.run([&] { self.result.at(index).names.emplace_back(view(name)); });
+		return self.run([&] { 
+			self.result.at(index).names.add(view(name));
+			if (self.index)
+				self.index->emplace_back(view(name), index);
+		});
 	};
 	context.finish(raven_pe_exports(bytes.data(), bytes.size(), &parsed, &context, each, named));
 	return std::move(context.result);

@@ -44,6 +44,13 @@ struct NativeContext {
 // Whether a parallel guest gets a host thread for each of its threads (see native_cpu.cpp).
 bool threaded_host();
 
+struct TranslatedCallFrame {
+	std::vector<uint64_t> words;
+	size_t depth = 0;
+	std::array<uint64_t, 4> floats{};
+	uint64_t result = 0;
+};
+
 struct NativeThreadState {
 	NativeContext context;
 	std::vector<NativeContext> callbacks;
@@ -57,6 +64,8 @@ struct NativeThreadState {
 	size_t translated_depth = 0;
 	std::array<uint64_t, 4> translated_floats{};
 	uint64_t translated_result = 0;
+	// The translated calls whose handlers wait for the current one: a window procedure can make another while its caller's still runs.
+	std::vector<TranslatedCallFrame> outer_translated;
 	pid_t task = 0;
 	bool stopped = true;
 	uint64_t served_guest = 0;
@@ -102,6 +111,8 @@ public:
 	bool read_alone(uint64_t address, void *into, size_t size) const;
 	// The same for writing: false when any of it is not writable in the guest, which then sees none of the bytes that did not go.
 	bool write_alone(uint64_t address, const void *from, size_t size);
+	// The same with the kernel reading `from`, which may be a mapped file that another program cuts short: the copy fails then.
+	bool copy_alone(uint64_t address, const void *from, size_t size);
 	// Whether a host thread that does not hold the turn may map, protect and free guest memory: the agent's service thread then makes
 	// the system calls, for any host thread, and the records of the guest's memory have their own lock.
 	bool memory_beside() const;
@@ -118,6 +129,13 @@ public:
 	// The same for pages of a mapped program image, which the program may protect although it did not allocate them.
 	void protect_image(uint64_t address, size_t size, int protection);
 	void unmap_memory(uint64_t address);
+	// Readable and writable memory for what one call shows the guest, such as a message's structure: given back it stays mapped for the
+	// next call that wants the same size, up to 16 such blocks, so its contents are whatever the last one left. It may be unmapped too.
+	uint64_t lend_memory(size_t size);
+	void return_memory(uint64_t address);
+	// Gives back a block of map_shared_memory that a guest thread held: cleared, it waits for the next call that wants its size, up to
+	// 16 of them, so that a program that keeps starting threads does not map and unmap the same blocks each time.
+	void return_shared_memory(uint64_t address);
 	// The agent (see agent.h): its code copied into the guest and its service thread started there, untraced, in the thread group of
 	// the task that started it. The guest's own threads stay traced until they move to the agent.
 	void start_agent();
@@ -143,6 +161,18 @@ public:
 	pid_t agent_task() const;
 	// How many of the runtime's system calls the service thread made in place of a stopped task.
 	uint64_t agent_calls() const;
+	// Keeps the service thread awake while it lives, for an operation that makes several system calls in the guest: one made while the
+	// thread sleeps takes ten times as long.
+	class AgentHold {
+	public:
+		explicit AgentHold(uint32_t *count = nullptr) : count(count) {}
+		AgentHold(AgentHold &&other) noexcept : count(std::exchange(other.count, nullptr)) {}
+		AgentHold &operator=(AgentHold &&) = delete;
+		~AgentHold() { if (count) __atomic_sub_fetch(count, 1, __ATOMIC_RELEASE); }
+	private:
+		uint32_t *count;
+	};
+	[[nodiscard]] AgentHold hold_agent();
 	// A system call the service thread makes inside the guest, without stopping any task; an error number in the result throws.
 	uint64_t agent_syscall(uint64_t number, uint64_t a1 = 0, uint64_t a2 = 0, uint64_t a3 = 0, uint64_t a4 = 0, uint64_t a5 = 0,
 		uint64_t a6 = 0);
@@ -155,6 +185,16 @@ public:
 	void discard_memory(uint64_t address, size_t size);
 	// Backs a reservation nothing has touched with memory the host maps as well, as thread stacks are: copies there need no kernel.
 	void share_memory(uint64_t address, size_t size);
+	// Pages no other part of the process has, zero at first, in a file the host and the guest both hold: the host maps them from the
+	// descriptor, which stays the process's, and map_stored maps them in the guest. Whoever took them punches a hole there at the end.
+	struct StoredPages {
+		int descriptor;
+		uint64_t offset;
+	};
+	StoredPages store_pages(size_t size);
+	uint64_t map_stored(uint64_t offset, size_t size);
+	// New memory of the guest's that the host maps as well.
+	uint64_t map_shared_memory(size_t size, int protection);
 	// Dynamic image mappings share LoadedImage storage; the loader owns initialization and lifetime.
 	void map_image(LoadedImage &image);
 	void unmap_image(uint64_t address);
@@ -175,6 +215,8 @@ public:
 	// Traps made before the process from the bytes of the images it maps, as a warm host makes them once for every start: a process
 	// that has none yet takes them whole.
 	void add_api_traps(std::map<uint64_t, ApiTrap> traps);
+	// The runtime ends with this process: its traps are left to the kernel with the memory they are in, not walked.
+	void leave_api_traps();
 	NativeMode mode() const;
 	// x86 only: FS addresses the 4 KiB TEB at base through a host LDT descriptor.
 	void set_teb(uint64_t base);
@@ -251,13 +293,22 @@ public:
 	// The same for a call the guest queued earlier, which serve_alone answers first: `alone` gets the stub and the record's eight
 	// argument words followed by its four floating-point ones.
 	void set_concurrent_queued(std::function<std::optional<uint64_t>(uint64_t, const uint64_t *)> alone);
+	// Draws what a guest thread left in its block's ring (see DrawingQueue), on the thread's own host thread: `next` gives the records in
+	// order, each once the one before is drawn, and nothing at the end. `alone` says the host thread is outside the turn; the answer is
+	// false when the record last given needs the turn, which begins with it. Without a way to hear of drawings nothing is set.
+	using Drawing = std::function<bool(const std::function<const uint64_t *()> &next, bool alone)>;
+	bool set_drawing(Drawing draw);
+	bool draw_left(uint64_t *block, bool alone);
+	// A read or a write the guest thread whose call is served beside the turn makes itself, between a descriptor of its own (see
+	// hand_descriptor) and its memory: the bytes are copied once. What the system call returned, or nothing when that thread cannot.
+	std::optional<int64_t> transfer_beside(bool write, int descriptor, uint64_t address, size_t size);
 	// The same for a system call that stopped a guest in the agent's hands: `alone` gets the address after the instruction, the number,
 	// and the four argument words followed by the stack pointer. The guest goes on at that address with the result in RAX.
 	void set_concurrent_service(std::function<std::optional<uint64_t>(uint64_t, uint64_t, const uint64_t *)> alone);
 	// With RAVEN_CYCLES, where a thread goes on after a system call the runtime answered, to stamp it (see raven_service_landing).
 	void set_service_landing(uint64_t landing);
 	// Answers the call in `block` that way; false when it is not one or needs the runtime.
-	bool serve_alone(uint64_t *block);
+	bool serve_alone(uint64_t *block, bool stopped = false);
 	// A guest held by its thread's suspension (held) is not let go on after its call is answered: the stop is the thread's to go on with.
 	bool serve_stopped_alone(pid_t task, int status, uint64_t *block, const std::function<bool()> &held = {});
 	bool serve_service_alone(pid_t task);
@@ -275,6 +326,10 @@ public:
 		uint32_t opened, saved, called, returned, closed, left;
 		// Where a thread that did not make the call resumes.
 		uint32_t restart = 0;
+		// A window that holds several things (`gave` is not 0) begins at `restart` and has its `left` last up to `gave`. What it holds is
+		// listed in the thread's block, with R8 on top of it between `opened` and `noted`, at `letting` and at `giving`.
+		uint32_t noted = 0, letting = 0, giving = 0, gave = 0;
+		static constexpr uint32_t list = 0x440, listed = 0x640, most = 64;
 	};
 	// Kept for the process, as the pauses of its tasks are; `gate` is kernel_gate's.
 	static void set_guest_windows(std::vector<GuestWindow> windows, uint64_t gate, std::function<void(uint64_t)> leave);
@@ -329,6 +384,9 @@ public:
 	// yield traps follow the last shared-block read, so their saved registers can survive another thread using the block.
 	void set_served_calls(uint64_t *block, std::vector<uint64_t> stubs, size_t stub_size, size_t wait_offset,
 		std::vector<uint64_t> yield_traps, std::function<void(uint64_t stub)> handler, std::vector<uint64_t> queued_stubs = {});
+	// The same for a 32-bit program, whose threads share one block when they take turns on one task: `stubs` are the served exports and
+	// `shared` the places of the code they share (see served_stub.h). The handler has the arguments as words, eight at the most.
+	void set_served_calls32(std::vector<uint64_t> stubs, std::vector<uint64_t> shared, std::function<void(uint64_t stub)> handler);
 	// Host-recorded TEB of a served call, zero outside that path.
 	uint64_t serving_teb() const;
 	bool serving() const;
@@ -336,6 +394,8 @@ public:
 	void decline_served();
 	bool serving_queued() const;
 	void set_queued_gl_elements(bool available);
+	// Leaves the guest address of the shared file listings in the calling thread's block (see guest_listings.h).
+	void set_thread_listings(uint64_t table);
 	// Runs before the guest runs again: before every resumption and before a served call is answered.
 	void set_resume_hook(std::function<void()> hook);
 	// Diagnostics: interrupts a guest that runs without stopping every `period` and reports where it was.
@@ -344,8 +404,13 @@ public:
 private:
 	NativeResult resume_task(std::chrono::milliseconds timeout);
 	void make_served_block(uint64_t teb, uint64_t &guest, uint64_t *&host);
+	void place_served_block(uint64_t teb, uint64_t guest);
 	uint64_t map_file(int descriptor, size_t size, uint64_t offset, bool transfer, uint64_t address = 0);
+	uint64_t map_view(uint64_t guest_descriptor, size_t size, uint64_t offset, uint64_t address);
 	uint64_t receive_descriptor(int descriptor, uint64_t scratch);
+	// Memory of the guest's own, or the part of the store that begins at `stored`.
+	uint64_t map_pages(size_t size, int protection, uint64_t address, std::optional<uint64_t> stored);
+	void open_store();
 	void install_seccomp();
 	bool serve_pending();
 	bool queued_pending() const;

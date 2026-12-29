@@ -49,6 +49,11 @@ void store_system_time(uint8_t *page, size_t at, uint64_t value)
 {
 	const auto word = [&](size_t offset) { return std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t *>(page + at + offset)); };
 	word(8).store(uint32_t(value >> 32), std::memory_order_release);
+	// The low word and the first high copy at once, where they can be: the guest's own GetTickCount reads them so.
+	if (at % 8 == 0) {
+		std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t *>(page + at)).store(value, std::memory_order_release);
+		return;
+	}
 	word(0).store(uint32_t(value), std::memory_order_release);
 	word(4).store(uint32_t(value >> 32), std::memory_order_release);
 }
@@ -176,15 +181,7 @@ static void map_shared_user_data(NativeProcess &process)
 // The host maps a thread block as well: most calls leave the last error there, and that takes no call into the kernel.
 static uint64_t map_thread_block(NativeProcess &process)
 {
-	const auto block = process.map_memory(8192, PROT_NONE);
-	try {
-		process.share_memory(block, 8192);
-		process.protect_memory(block, 8192, PROT_READ | PROT_WRITE);
-	} catch (...) {
-		process.unmap_memory(block);
-		throw;
-	}
-	return block;
+	return process.map_shared_memory(8192, PROT_READ | PROT_WRITE);
 }
 
 NativeEnvironment::NativeEnvironment(NativeProcess &process, uint64_t image_base,
@@ -305,7 +302,7 @@ void NativeEnvironment::release_thread_block(uint64_t teb)
 			thread_ids.erase(known);
 		}
 	}
-	process.unmap_memory(teb);
+	process.return_shared_memory(teb);
 }
 
 void NativeEnvironment::x86_constructor(uint64_t image_base, uint32_t process_id, uint32_t thread_id)

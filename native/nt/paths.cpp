@@ -2,6 +2,7 @@
 #include "actctx.h"
 #include "apps.h"
 #include "confine.h"
+#include "file_attributes.h"
 #include "file_security.h"
 #include "msix.h"
 #include "sandbox.h"
@@ -15,14 +16,18 @@
 #include <cstdlib>
 #include <dirent.h>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <pthread.h>
+#include <linux/openat2.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace raven {
@@ -82,10 +87,11 @@ FolderChecks folder_checks;
 // Looks for an entry that differs from name only by case, so Windows spellings find Linux files. The entries of a folder are kept by
 // their upper-case spelling: programs ask for files that are not there by the hundred, Office for a library at each click, and each miss
 // read the whole folder. A folder kept is watched with inotify, whose events the kernel queues as each change is made, so the queue
-// read before each lookup tells which listings went out of date, and a lookup in a folder that did not change looks at nothing on disk.
+// read before each lookup tells what each listing gained and lost, and a lookup in a folder that is watched looks at nothing on disk.
 // Without a watch (none left, or no inotify) a folder is checked by its time stamp at each lookup, and one changed in the last two
-// seconds is read again each time, as its time stamp may not have moved for a change made within the same tick.
-std::optional<std::string> case_match(const std::filesystem::path &directory, const std::string &name)
+// seconds is read again each time, as its time stamp may not have moved for a change made within the same tick. The later names of one path
+// do not `look` at the queue again: the first did. `folder` tells that the entry is known to be a folder itself, and no link to one.
+std::optional<std::string> case_match(const std::filesystem::path &directory, const std::string &name, bool look = true, bool *folder = nullptr)
 {
 	const auto key = [](std::u16string text) {
 		for (auto &character : text)
@@ -95,8 +101,25 @@ std::optional<std::string> case_match(const std::filesystem::path &directory, co
 	struct Listing {
 		timespec changed{};
 		int watch = -1;
+		// With each name, whether it is known to be a folder.
 		std::unordered_map<std::string, bool> exact;
-		std::unordered_map<std::u16string, std::string> names;
+		// Names that differ only by case stand side by side, so one deleted leaves the others.
+		std::unordered_multimap<std::u16string, std::string> names;
+		void add(std::u16string folded, const char *name, bool folder)
+		{
+			if (exact.insert_or_assign(name, folder).second)
+				names.emplace(std::move(folded), name);
+		}
+		void remove(const std::u16string &folded, const char *name)
+		{
+			if (!exact.erase(name))
+				return;
+			for (auto [at, end] = names.equal_range(folded); at != end; ++at)
+				if (at->second == name) {
+					names.erase(at);
+					break;
+				}
+		}
 	};
 	struct Listings {
 		std::mutex lock;
@@ -130,8 +153,8 @@ std::optional<std::string> case_match(const std::filesystem::path &directory, co
 				watched.erase(watch);
 			}
 		}
-		// Drops the listings of the folders that changed since the last lookup.
-		void drain()
+		// Brings the listings up to what happened in their folders since the last lookup, and drops those of folders deleted or moved.
+		void drain(std::u16string (*key)(std::u16string))
 		{
 			alignas(inotify_event) char events[4096];
 			for (ssize_t length; notify >= 0 && (length = ::read(notify, events, sizeof events)) > 0;)
@@ -143,11 +166,20 @@ std::optional<std::string> case_match(const std::filesystem::path &directory, co
 							forget(folders.begin()->first);
 						continue;
 					}
-					if (const auto found = watched.find(event->wd); found != watched.end()) {
-						const auto spellings = found->second;
-						for (const auto &folder : spellings)
-							forget(folder);
+					const auto found = watched.find(event->wd);
+					if (found == watched.end())
+						continue;
+					const bool added = event->mask & (IN_CREATE | IN_MOVED_TO), removed = event->mask & (IN_DELETE | IN_MOVED_FROM);
+					if (event->len && (added || removed)) {
+						const auto folded = key(from_utf8(event->name));
+						for (const auto &folder : found->second)
+							if (const auto listing = folders.find(folder); listing != folders.end())
+								added ? listing->second.add(folded, event->name, event->mask & IN_ISDIR) : listing->second.remove(folded, event->name);
+						continue;
 					}
+					const auto spellings = found->second;
+					for (const auto &folder : spellings)
+						forget(folder);
 				}
 		}
 	};
@@ -159,7 +191,8 @@ std::optional<std::string> case_match(const std::filesystem::path &directory, co
 		listings->lock.unlock();
 	}) == 0;
 	std::lock_guard guard(listings->lock);
-	listings->drain();
+	if (look)
+		listings->drain(key);
 	auto cached = listings->folders.find(directory.native());
 	if (cached == listings->folders.end() || cached->second.watch < 0) {
 		folder_checks.count.fetch_add(1, std::memory_order_relaxed);
@@ -175,7 +208,7 @@ std::optional<std::string> case_match(const std::filesystem::path &directory, co
 			if (listings->folders.size() > 4096)
 				while (!listings->folders.empty())
 					listings->forget(listings->folders.begin()->first);
-			// Watched before it is read: a change made while it is read drops the listing at the next lookup.
+			// Watched before it is read: a change made while it is read reaches the listing at the next lookup.
 			Listing listing{status.st_mtim, -1, {}, {}};
 			if (listings->notify >= 0)
 				listing.watch = ::inotify_add_watch(listings->notify, directory.c_str(),
@@ -188,21 +221,24 @@ std::optional<std::string> case_match(const std::filesystem::path &directory, co
 				std::error_code ignored;
 				return std::filesystem::exists(directory / name, ignored) ? std::optional<std::string>(name) : std::nullopt;
 			}
-			while (const auto *entry = ::readdir(handle)) {
-				listing.exact.emplace(entry->d_name, true);
-				listing.names.emplace(key(from_utf8(entry->d_name)), entry->d_name);
-			}
+			while (const auto *entry = ::readdir(handle))
+				listing.add(key(from_utf8(entry->d_name)), entry->d_name, entry->d_type == DT_DIR);
 			::closedir(handle);
 			if (listing.watch >= 0)
 				listings->watched[listing.watch].push_back(directory.native());
 			cached = listings->folders.insert_or_assign(directory.native(), std::move(listing)).first;
 		}
 	}
-	if (cached->second.exact.contains(name))
+	if (const auto same = cached->second.exact.find(name); same != cached->second.exact.end()) {
+		if (folder)
+			*folder = same->second;
 		return name;
+	}
 	const auto found = cached->second.names.find(key(from_utf8(name)));
 	if (found == cached->second.names.end())
 		return std::nullopt;
+	if (folder)
+		*folder = cached->second.exact.at(found->second);
 	return found->second;
 }
 }
@@ -285,11 +321,18 @@ NativePaths::~NativePaths()
 	for (auto &folder : drive_folders)
 		if (const int descriptor = folder.load(std::memory_order_relaxed); descriptor >= 0)
 			::close(descriptor);
+	if (const int descriptor = prefix_folder.load(std::memory_order_relaxed); descriptor >= 0)
+		::close(descriptor);
 }
 
 int NativePaths::status(const std::filesystem::path &host, struct stat &result, bool follow) const
 {
-	const int flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
+	const auto [folder, rest] = place(host);
+	return ::fstatat(folder, rest, &result, follow ? 0 : AT_SYMLINK_NOFOLLOW);
+}
+
+std::pair<int, const char *> NativePaths::place(const std::filesystem::path &host) const
+{
 	// PREFIX/drive_X/rest: the letter X and the rest, which is read from the drive's folder.
 	const auto &text = host.native(), &root = prefix.root().native();
 	const size_t letter_at = root.size() + 7;
@@ -309,10 +352,10 @@ int NativePaths::status(const std::filesystem::path &host, struct stat &result, 
 		}
 		if (descriptor >= 0) {
 			const char *rest = text.c_str() + letter_at + 2;
-			return ::fstatat(descriptor, *rest ? rest : ".", &result, flags);
+			return {descriptor, *rest ? rest : "."};
 		}
 	}
-	return ::fstatat(AT_FDCWD, text.c_str(), &result, flags);
+	return {AT_FDCWD, text.c_str()};
 }
 
 std::optional<std::filesystem::path> NativePaths::drive_root(char16_t letter) const
@@ -485,15 +528,24 @@ std::optional<NativePaths::Resolved> NativePaths::resolve_direct(const std::u16s
 		result.exists = std::filesystem::is_directory(*host, error);
 		result.writable = false;
 	}
+	const bool layered = !packaged && (path[0] | 0x20) != u'z' && app_layer().active();
+	// Whether no folder above the path is a link, the drive's own among them: `folder` tells it of the last part, `straight` of those above.
+	bool first = true, straight = true, folder = false;
+	if (layered)
+		case_match(prefix.root(), host->filename().string(), std::exchange(first, false), &folder);
 	while (!rest.empty()) {
 		const auto end = rest.find(u'\\');
 		const auto part = rest.substr(0, end);
 		if (!part.empty()) {
 			const auto name = to_utf8(part);
 			const bool last = end == rest.npos || end + 1 == rest.size();
-			if (const auto match = result.exists ? case_match(result.host, name) : std::nullopt)
+			straight = straight && folder;
+			folder = false;
+			if (const auto match = result.exists ? case_match(result.host, name, std::exchange(first, false), &folder) : std::nullopt)
 				result.host /= *match;
 			else {
+				// What is not there is no link.
+				folder = true;
 				result.host /= name;
 				if (result.exists)
 					result.exists = false;
@@ -507,15 +559,15 @@ std::optional<NativePaths::Resolved> NativePaths::resolve_direct(const std::u16s
 			break;
 		rest = rest.substr(end + 1);
 	}
-	if (!packaged && (path[0] | 0x20) != u'z' && app_layer().active())
-		apply_layer(result);
+	if (layered)
+		apply_layer(result, false, straight);
 	if ((path[0] | 0x20) == u'z') {
 		const auto access = sandbox().access(result.host);
 		if (access == Sandbox::Access::none) {
 			sandbox().refuse(result.host, "open");
 			return Resolved{std::filesystem::path("/proc/raven-denied") / result.host.filename(), false, false, true, false};
 		}
-		result.writable = access == Sandbox::Access::write && changeable(result.host);
+		result.writable = access == Sandbox::Access::write && !in_package_store(result.host);
 	}
 	return result;
 }
@@ -528,15 +580,21 @@ bool NativePaths::listed(const std::filesystem::path &host) const
 	return in_prefix(host) || sandbox().access(host) != Sandbox::Access::none;
 }
 
-bool NativePaths::changeable(const std::filesystem::path &host) const
+bool NativePaths::in_package_store(const std::filesystem::path &host) const
 {
 	const std::string_view path = host.native(), root = prefix.root().native();
 	if (path.size() > root.size() && path.starts_with(root) && path[root.size()] == '/') {
 		const auto relative = path.substr(root.size() + 1);
 		const auto first = relative.substr(0, relative.find('/'));
-		if (first == "msix-packages" || first == "msix-trusted-publishers")
-			return false;
+		return first == "msix-packages" || first == "msix-trusted-publishers";
 	}
+	return false;
+}
+
+bool NativePaths::changeable(const std::filesystem::path &host) const
+{
+	if (in_package_store(host))
+		return false;
 	return in_prefix(host) || sandbox().access(host) == Sandbox::Access::write;
 }
 
@@ -584,9 +642,9 @@ bool NativePaths::shared(const std::filesystem::path &host) const
 	return relative.empty() ? in_prefix(host) : !in_layer && app_layer().owns(relative);
 }
 
-std::filesystem::path NativePaths::layer_root() const
+const std::filesystem::path &NativePaths::layer_root() const
 {
-	return layers_directory(prefix.root()) / app_layer().app().id;
+	return app_layer().root();
 }
 
 std::string NativePaths::layer_relative(const std::filesystem::path &host, bool &in_layer) const
@@ -610,9 +668,36 @@ std::string NativePaths::layer_relative(const std::filesystem::path &host, bool 
 
 // A prefix path as an installed program sees it: its layer's copy stands over the prefix's, a path it deleted is missing, and what it
 // makes where it does not own goes to the layer.
+int NativePaths::root_folder() const
+{
+	int descriptor = prefix_folder.load(std::memory_order_acquire);
+	if (descriptor < 0) {
+		const int opened = ::open(prefix.root().c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+		// Two threads may open it at once: the first one stored is kept.
+		if (opened >= 0 && prefix_folder.compare_exchange_strong(descriptor, opened, std::memory_order_acq_rel))
+			return opened;
+		if (opened >= 0)
+			::close(opened);
+	}
+	return descriptor;
+}
+
 std::filesystem::path NativePaths::through_links(const std::filesystem::path &host, bool whole) const
 {
 	const auto folder = whole ? host : host.parent_path();
+	// Nearly no folder is reached through a link: the kernel says so in one walk, where the library asks about each folder on the way.
+	const auto &path = folder.native(), &root = prefix.root().native();
+	if (path.size() > root.size() + 1 && path.starts_with(root) && path[root.size()] == '/') {
+		const int top = root_folder();
+		open_how how{};
+		how.flags = O_PATH | O_CLOEXEC;
+		how.resolve = RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH;
+		const int opened = top < 0 ? -1 : int(::syscall(SYS_openat2, top, path.c_str() + root.size() + 1, &how, sizeof how));
+		if (opened >= 0) {
+			::close(opened);
+			return host;
+		}
+	}
 	std::error_code error;
 	const auto real = std::filesystem::weakly_canonical(folder, error);
 	if (error || real == folder)
@@ -626,7 +711,7 @@ std::filesystem::path NativePaths::through_links(const std::filesystem::path &ho
 	return whole ? target : target / host.filename();
 }
 
-void NativePaths::apply_layer(Resolved &result, bool followed) const
+void NativePaths::apply_layer(Resolved &result, bool followed, bool straight) const
 {
 	bool in_layer = false;
 	const auto relative = layer_relative(result.host, in_layer);
@@ -635,7 +720,12 @@ void NativePaths::apply_layer(Resolved &result, bool followed) const
 	const auto &layer = app_layer();
 	// The layer is walked by the prefix's spelling, each name matched without case like the prefix's own.
 	auto copy = layer_root();
-	bool found = std::filesystem::is_directory(copy), parent_found = found;
+	// The folder of the layers is watched as every folder looked in, so a program without a layer yet costs no look at the disk.
+	const auto layers = copy.parent_path();
+	const auto id = copy.filename().string();
+	bool folder = false;
+	bool found = case_match(layers, id, false, &folder) == id && (folder || std::filesystem::is_directory(copy)), parent_found = found;
+	const bool deletions = case_match(layers, id + ".deleted", false).has_value();
 	const std::filesystem::path parts(relative);
 	for (const auto &part : parts) {
 		parent_found = found;
@@ -648,10 +738,10 @@ void NativePaths::apply_layer(Resolved &result, bool followed) const
 		result.exists = result.parent_exists = true;
 		return;
 	}
-	const bool hidden = layer.deleted(relative), prefix_parent = result.parent_exists;
+	const bool hidden = deletions && layer.deleted(relative), prefix_parent = result.parent_exists;
 	// A path through a link to a folder of the prefix, where the layer holds none of its own, is the path of what the link points to, as
 	// Windows follows it: a change made through the link lands in the layer where the file really is, and the link stays a link.
-	if (!followed && !parent_found && !hidden)
+	if (!followed && !straight && !parent_found && !hidden)
 		if (const auto real = through_links(result.host); real != result.host) {
 			result.host = real;
 			apply_layer(result, true);
@@ -661,7 +751,7 @@ void NativePaths::apply_layer(Resolved &result, bool followed) const
 		result.exists = false;
 	if (!result.exists) {
 		const auto parent = std::filesystem::path(relative).parent_path().generic_string();
-		if (!parent.empty() && layer.deleted(parent))
+		if (!parent.empty() && deletions && layer.deleted(parent))
 			result.parent_exists = false;
 		else if (parent_found)
 			result.parent_exists = true;
@@ -683,32 +773,52 @@ std::filesystem::path NativePaths::preferred(const std::filesystem::path &host) 
 	return std::filesystem::exists(std::filesystem::symlink_status(copy, error)) ? copy : host;
 }
 
-std::vector<std::filesystem::path> NativePaths::other_entries(const std::filesystem::path &directory) const
+std::optional<std::vector<NativePaths::Entry>> NativePaths::entries(const std::filesystem::path &directory, DIR *listing,
+	const std::function<bool(std::u16string_view)> &wanted) const
 {
-	std::vector<std::filesystem::path> names;
 	bool in_layer = false;
 	auto relative = layer_relative(directory, in_layer);
-	if (relative.empty())
-		return names;
 	// Through a link of the prefix, the layer's entries are those of the folder it points to.
-	if (!in_layer)
+	if (!relative.empty() && !in_layer)
 		if (const auto real = through_links(directory, true); real != directory)
 			if (auto followed = layer_relative(real, in_layer); !followed.empty())
 				relative = std::move(followed);
-	const auto other = in_layer ? prefix.root() / relative : layer_root() / relative;
-	const auto here = in_layer ? layer_root() / relative : prefix.root() / relative;
-	std::error_code error;
-	for (const auto &entry : std::filesystem::directory_iterator(other, error)) {
-		const auto name = entry.path().filename().string();
-		std::error_code missing;
-		if (std::filesystem::exists(std::filesystem::symlink_status(here / name, missing)))
-			continue;
-		// A prefix entry the program deleted stays hidden; a layer entry always shows.
-		if (in_layer && app_layer().deleted(relative + "/" + name))
-			continue;
-		names.push_back(entry.path());
+	// The other side is read once, whole: looking there for each name costs more than the names do.
+	std::unordered_set<std::string> others;
+	const auto other = relative.empty() ? std::filesystem::path() : in_layer ? prefix.root() / relative : layer_root() / relative;
+	if (!other.empty()) {
+		const std::unique_ptr<DIR, int (*)(DIR *)> stream(::opendir(other.c_str()), ::closedir);
+		while (const auto *item = stream ? ::readdir(stream.get()) : nullptr)
+			if (const std::string_view name = item->d_name; name != "." && name != "..")
+				others.emplace(name);
 	}
-	return names;
+	// Everything in a folder of the layer shows, and all of the prefix to a program that deleted nothing there.
+	const bool all = in_layer || (in_prefix(directory / ".") && !app_layer().any_deleted());
+	std::vector<Entry> found;
+	for (;;) {
+		errno = 0;
+		const auto *item = ::readdir(listing);
+		if (!item) {
+			if (errno)
+				return std::nullopt;
+			break;
+		}
+		const bool both = !others.empty() && others.erase(item->d_name);
+		auto name = from_utf8(item->d_name);
+		if (!wanted(name))
+			continue;
+		auto host = directory / item->d_name;
+		if (all || listed(host))
+			found.push_back({std::move(name), both && !in_layer ? other / item->d_name : std::move(host)});
+	}
+	for (const auto &left : others) {
+		// A prefix entry the program deleted stays hidden; a layer entry always shows.
+		if (in_layer && app_layer().deleted(relative + "/" + left))
+			continue;
+		if (auto name = from_utf8(left); wanted(name))
+			found.push_back({std::move(name), other / left});
+	}
+	return found;
 }
 
 bool NativePaths::prepare_change(Resolved &resolved, bool copy, bool tree) const
@@ -777,6 +887,7 @@ bool NativePaths::prepare_change(Resolved &resolved, bool copy, bool tree) const
 			return false;
 		if (!std::filesystem::is_symlink(status))
 			copy_file_security(resolved.host, target);
+			copy_file_attributes(resolved.host, target);
 	}
 	if (layer.deleted(relative))
 		layer.mark_deleted(relative, false);
@@ -907,7 +1018,7 @@ std::u16string NativePaths::library_location(std::u16string_view image_path, std
 	std::string lower;
 	for (const auto character : name)
 		lower.push_back(character >= u'A' && character <= u'Z' ? char(character + 32) : char(character));
-	if (std::find(std::begin(runtime_components), std::end(runtime_components), lower) != std::end(runtime_components))
+	if (runtime_brings(lower))
 		return system_directory(wide) + u"\\" + std::u16string(name);
 	// So are Direct2D, DirectWrite and Windows Animation, served by files of other names, with or without the extension.
 	const auto bare = lower.ends_with(".dll") ? lower.substr(0, lower.size() - 4) : lower;
@@ -963,8 +1074,11 @@ bool NativePaths::set_current(std::u16string_view path)
 
 bool NativePaths::resolves_alone(std::u16string_view path) const
 {
+	// Most paths name their drive, which is all that counts here.
+	if (path.size() > 2 && path[1] == u':' && path[2] == u'\\')
+		return !wow64 && ((path[0] | 0x20) >= u'a' && (path[0] | 0x20) < u'z');
 	const auto named = full(path);
-	return !wow64 && !app_layer().active() && !named.empty() && (named[0] | 0x20) != u'z';
+	return !wow64 && !named.empty() && (named[0] | 0x20) != u'z';
 }
 
 std::u16string NativePaths::dos(const std::filesystem::path &host) const

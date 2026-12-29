@@ -3,6 +3,7 @@
 #include "pe/loaded_image.h"
 #include "pe/module_set.h"
 #ifdef RAVEN_NATIVE_CPU
+#include "cpu/memory_heir.h"
 #include "cpu/native_cpu.h"
 #include "nt/providers.h"
 #include "nt/loader.h"
@@ -10,6 +11,7 @@
 #include "nt/launch.h"
 #include "nt/actctx.h"
 #include "nt/elevation.h"
+#include "nt/registry.h"
 #include "nt/restart.h"
 #include "nt/snapshot.h"
 #include "nt/apps.h"
@@ -48,14 +50,17 @@
 #include <mutex>
 #include <optional>
 #include <cerrno>
+#include <csignal>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <stdexcept>
+#include <tuple>
 
 #ifdef RAVEN_NATIVE_CPU
 // What the runtime frees once its process ended stays allocated: the kernel takes the memory back whole (raven::end_with_process).
@@ -100,18 +105,23 @@ static raven::ModuleBytes map_module(const std::filesystem::path &path)
 	return std::move(*bytes);
 }
 
-// A program the command line names: read whole when it is small enough to be a .NET image built for any CPU, which may be widened to the
-// form a 64-bit process loads, and mapped otherwise, as such images never come that large.
+// A program the command line names: mapped, and copied only when it is a .NET image built for any CPU, whose header is widened to the form
+// a 64-bit process loads.
 static raven::ModuleBytes read_program(const char *path, bool widen)
 {
-	std::error_code error;
-	const auto size = std::filesystem::file_size(path, error);
-	if (!error && size > 256 * 1024 * 1024)
-		return map_module(path);
-	auto bytes = read_file(path);
-	if (widen)
-		raven::widen_il_only_image(bytes);
-	return bytes;
+	auto bytes = map_module(path);
+	if (!widen)
+		return bytes;
+	const std::span<const uint8_t> view = bytes;
+	try {
+		if (const raven::PEImage image(view); image.is_64 || !image.il_only())
+			return bytes;
+	} catch (const std::runtime_error &) {
+		// Whoever loads the image says what is wrong with it.
+		return bytes;
+	}
+	std::vector<uint8_t> copy(view.begin(), view.end());
+	return raven::widen_il_only_image(copy) ? raven::ModuleBytes(std::move(copy)) : std::move(bytes);
 }
 #ifdef RAVEN_NATIVE_CPU
 static raven::ModuleBytes read_module(const std::filesystem::path &path)
@@ -151,13 +161,25 @@ static int native_result(const raven::NativeResult &result,bool process_exit=fal
 		std::cerr << "raven: unimplemented native process API";
 	else if (result.stop == raven::NativeStop::exception)
 		std::cerr << "raven: structured exception 0x" << std::hex << result.value << " (guest handler dispatch not implemented)";
-	else
+	else {
+		// What the parent of a program that crashed learns, as on Windows.
+		if (process_exit)
+			leave_exit_code(result.signal==SIGILL ? 0xc000001dU : result.signal==SIGFPE ? 0xc0000094U : result.signal==SIGTRAP ? 0x80000003U : 0xc0000005U);
 		std::cerr << "raven: native guest fault signal " << result.signal;
+	}
 	std::cerr << " at 0x" << std::hex << result.instruction;
 	if (result.stop == raven::NativeStop::fault && result.fault_address)
 		std::cerr << " (address 0x" << result.fault_address << ")";
 	std::cerr << '\n';
 	return 1;
+}
+
+// The result of the process this runtime was started for, which is all it still has to say.
+static int last_result(const raven::NativeResult &result, bool inherited_stdio)
+{
+	const int code = native_result(result, true, inherited_stdio);
+	raven::leave_memory_to_heir();
+	return code;
 }
 #endif
 
@@ -381,6 +403,13 @@ int main(int argc, char **argv)
 			suspended_fd=std::atoi(std::string(option.substr(15)).c_str());
 			::fcntl(suspended_fd,F_SETFD,FD_CLOEXEC);
 		}
+		else if (option.starts_with("--console-fd=")) {
+			// The terminal of a pseudo console becomes this process's own, in a session that leaves the creator's.
+			const int terminal=std::atoi(std::string(option.substr(13)).c_str());
+			::setsid();
+			if (::ioctl(terminal,TIOCSCTTY,0)) std::cerr << "raven: --console-fd does not name a free terminal\n";
+			::close(terminal);
+		}
 		else if (option.starts_with("--inherit-fd=")) inherit_fd=std::atoi(std::string(option.substr(13)).c_str());
 		else if (option.starts_with("--startup-fd=")) startup_fd=std::atoi(std::string(option.substr(13)).c_str());
 		else if (option.starts_with("--handle-channel-fd=")) handle_channel_fd=std::atoi(std::string(option.substr(20)).c_str());
@@ -526,8 +555,12 @@ int main(int argc, char **argv)
 					raven::sandbox().load(prefix.root());
 					raven::sandbox().allow_system_reading();
 					if (handle_channel_fd<0 && !command_line_text) {
+						// A folder the program knows by its name on drive Z is granted; one on a drive of the prefix is the program's already. The
+						// prefix's own folder holds the grants and the registry, which no program is handed.
 						const auto root=std::filesystem::absolute(prefix.root()).lexically_normal().string()+"/";
-						if (!directory.lexically_normal().string().starts_with(root)) raven::sandbox().grant(directory,true);
+						const auto folder=directory.lexically_normal().string();
+						if (!folder.starts_with(root) || (folder!=root && raven::NativePaths(prefix).dos(directory).starts_with(u"Z:")))
+							raven::sandbox().grant(directory,true);
 						for (int i=last_file+1;i<argc;++i) {
 							std::string text=argv[i];
 							if (text.size()>2 && (text[0]=='Z' || text[0]=='z') && text[1]==':') {
@@ -535,7 +568,7 @@ int main(int argc, char **argv)
 								std::replace(text.begin(),text.end(),'\\','/');
 							}
 							std::error_code error;
-							if (text.starts_with("/") && std::filesystem::exists(text,error)) raven::sandbox().grant(text,true);
+							if (text.starts_with("/") && std::filesystem::exists(text,error)) raven::sandbox().hand_over(text);
 						}
 					}
 					// The system's own programs, libraries and tables the runtime ships, in the system directory of each width as Windows has them; a
@@ -555,11 +588,14 @@ int main(int argc, char **argv)
 								const bool notepad = name == "notepad.exe", wide = std::string_view(folder) == "system32";
 								const bool windows_folder = wide && (name == "regedit.exe" || name == "hh.exe" || name == "explorer.exe");
 								const auto source_file = from / program, windows = prefix.root() / "drive_c" / "windows";
-								if (!std::filesystem::exists(source_file, error))
+								// Every start looks at each of these files, so each is asked about once.
+								struct stat ours{};
+								if (::stat(source_file.c_str(), &ours))
 									continue;
 								const auto put_back = [&](const std::filesystem::path &target) {
-									if (std::filesystem::exists(target, error) && std::filesystem::file_size(target, error) == std::filesystem::file_size(source_file, error) &&
-										std::filesystem::last_write_time(target, error) >= std::filesystem::last_write_time(source_file, error))
+									struct stat theirs{};
+									if (!::stat(target.c_str(), &theirs) && theirs.st_size == ours.st_size &&
+										std::tie(theirs.st_mtim.tv_sec, theirs.st_mtim.tv_nsec) >= std::tie(ours.st_mtim.tv_sec, ours.st_mtim.tv_nsec))
 										return;
 									std::filesystem::copy_file(source_file, target, std::filesystem::copy_options::overwrite_existing, error);
 								};
@@ -646,24 +682,57 @@ int main(int argc, char **argv)
 					const auto program_name = std::filesystem::path(argv[first_file]).filename().string();
 					const bool installing = started_alone && !std::getenv("RAVEN_PREFIX_SETUP") && !std::getenv("RAVEN_NO_SNAPSHOT") &&
 						raven::installer_like(entry->image, program_name);
+					std::function<void()> before_start;
 					if (installing) {
-						std::filesystem::path before;
 						std::vector<std::string_view> arguments(argv + std::min(last_file + 1, argc), argv + argc);
 						const auto stem = raven::installation_name(program_name, arguments);
-						try {
-							before = raven::take_snapshot(prefix.root(), "install-" + stem);
-							raven::prune_snapshots(prefix.root(), "-install-", 10);
-						} catch (const std::exception &failure) {
-							std::cerr << "raven: no snapshot of the prefix before the installation: " << failure.what() << '\n';
-						}
+						// Whether a step of the snapshot was done; says why not.
+						const auto snapshot = [](const auto &step) {
+							try {
+								step();
+								return true;
+							} catch (const std::exception &failure) {
+								std::cerr << "raven: no snapshot of the prefix before the installation: " << failure.what() << '\n';
+								return false;
+							}
+						};
+						raven::BegunSnapshot begun;
+						bool unfinished = snapshot([&] { begun = raven::begin_snapshot(prefix.root(), "install-" + stem); });
 						// What the installation made belongs to the program it installed: once the installer and every program it started have
-						// ended, the prefix is compared with the snapshot. This process waits for them, and the installer runs in a child.
-						if (!before.empty() && ::prctl(PR_SET_CHILD_SUBREAPER, 1) == 0) {
+						// ended, the prefix is compared with the snapshot. This process waits for them, and the installer runs in a child, which
+						// makes its process while the snapshot is finished here and lets nothing of it run before the pipe says it is.
+						int gate[2]{-1, -1};
+						if (unfinished && ::prctl(PR_SET_CHILD_SUBREAPER, 1) == 0 && ::pipe2(gate, O_CLOEXEC) == 0) {
 							const pid_t installer = ::fork();
+							::close(gate[installer == 0 ? 1 : 0]);
 							// The programs the installer starts, the setup it unpacks among them, install with it.
-							if (installer == 0)
+							if (installer == 0) {
 								::setenv("RAVEN_INSTALLATION", "1", 1);
+								raven::warm_alone();
+								unfinished = false;
+								before_start = [ready = gate[0]] {
+									char byte;
+									while (::read(ready, &byte, 1) < 0 && errno == EINTR) {}
+									::close(ready);
+								};
+							}
 							if (installer > 0) {
+								std::filesystem::path before;
+								snapshot([&] { before = raven::finish_snapshot(begun); });
+								::close(gate[1]);
+								std::optional<raven::InstallationRecord> record;
+								const auto recording = [](const auto &step) {
+									try {
+										step();
+									} catch (const std::exception &failure) {
+										std::cerr << "raven: the installation was not recorded: " << failure.what() << '\n';
+									}
+								};
+								recording([&] {
+									raven::prune_snapshots(prefix.root(), "-install-", 10);
+									if (!before.empty())
+										record.emplace(prefix.root(), before);
+								});
 								int status = 0, code = 1;
 								for (;;) {
 									const pid_t ended = ::waitpid(-1, &status, 0);
@@ -675,16 +744,22 @@ int main(int argc, char **argv)
 									if (ended == installer)
 										code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 								}
-								try {
-									const auto app = raven::record_installation(prefix.root(), before, stem);
+								recording([&] {
+									if (!record)
+										return;
+									const auto app = record->finish(stem);
 									if (!app.id.empty())
 										std::cerr << "raven: recorded the installation of " << app.id << '\n';
-								} catch (const std::exception &failure) {
-									std::cerr << "raven: the installation was not recorded: " << failure.what() << '\n';
-								}
+								});
+								raven::leave_memory_to_heir();
 								return code;
 							}
+							if (installer < 0)
+								::close(gate[1]);
+						}
+						if (unfinished) {
 							::prctl(PR_SET_CHILD_SUBREAPER, 0);
+							snapshot([&] { raven::finish_snapshot(begun); });
 						}
 					}
 					// Every program takes the identity of its own executable: the program an installation recorded, or for one nothing installed
@@ -703,17 +778,22 @@ int main(int argc, char **argv)
 					// The runtime is confined, with the programs it starts, before the guest process exists: a program started from the host,
 					// unless it is one of the runtime's trusted programs, which see the whole host. A host kept warm for the next start is not:
 					// each start forked from it confines itself, with a broker of its own.
-					if (started_alone && !raven::sandbox().trusted() && !std::getenv("RAVEN_PREFIX_SETUP"))
-						raven::warm_defer([root = std::filesystem::absolute(prefix.root()).lexically_normal(),
+					if (started_alone && !raven::sandbox().trusted() && !std::getenv("RAVEN_PREFIX_SETUP")) {
+						const auto root = std::filesystem::absolute(prefix.root()).lexically_normal();
+						raven::warm_once([root] { raven::keep_brokers(root); });
+						raven::warm_defer([root,
 							abstract = x11 || (!std::getenv("WAYLAND_DISPLAY") && std::getenv("DISPLAY"))] { raven::confine(root, abstract); });
+					}
+					// The registry takes as long to read as the libraries do, so it is read beside them.
+					raven::NativeRegistry::read_ahead(prefix.registry_file());
 					// The libraries installed for every program, in the system directory of the program's width.
 					const auto system_directory = prefix.root() / "drive_c" / "windows" / (entry->image.is_64 ? "system32" : "syswow64");
 					// The program's own manifest names the side-by-side assemblies its libraries come from; it is read from the file, as the
 					// first libraries are found before the process exists.
 					{
 						std::string manifest;
-						for (const auto &resource : entry->image.resources())
-							if (resource.type == raven::ResourceKey{uint32_t(24)} && resource.name == raven::ResourceKey{uint32_t(1)} && resource.size < 1024 * 1024) {
+						for (const auto &resource : entry->image.resources(24))
+							if (resource.name == raven::ResourceKey{uint32_t(1)} && resource.size < 1024 * 1024) {
 								const auto bytes = entry->image.file_span(resource.data_address, resource.size);
 								manifest.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
 								break;
@@ -794,6 +874,25 @@ int main(int argc, char **argv)
 					std::vector<std::filesystem::path> later_folders;
 					// The components for 32-bit programs are the same libraries built for 32 bits, in a directory beside the runtime.
 					const auto component_directory = std::filesystem::read_symlink("/proc/self/exe").parent_path() / (entry->image.is_64 ? "" : "x86");
+					// The components every program gets are made ready beside this thread, the last it adds first, so that the two meet halfway;
+					// those of graphical programs too when the program itself asks for the window manager.
+					if (cpu_set_t usable; ::sched_getaffinity(0, sizeof usable, &usable) != 0 || CPU_COUNT(&usable) > 1) {
+						const bool graphical = std::any_of(entry->imports.begin(), entry->imports.end(), [](const auto &symbol) {
+							return ::strcasecmp(symbol.module.c_str(), "user32.dll") == 0;
+						});
+						std::vector<std::pair<std::string, std::filesystem::path>> files;
+						if (entry->image.is_64)
+							files.emplace_back("ucrtbase.dll", component_directory / "ucrtbase.dll");
+						else
+							files = {{"raven-rtl32.dll", component_directory / "raven-rtl32.dll"},
+								{"ucrtbase.dll", component_directory.parent_path() / "ucrtbase32.dll"}};
+						for (const char *file : {"raven-ntdll.dll", "raven-crypt32.dll", "raven-msacm32.dll", "raven-winmm.dll", "oleaut32.dll"})
+							files.emplace_back(file, component_directory / file);
+						if (graphical)
+							for (const char *file : {"raven-storage.dll", "raven-shell.dll", "raven-user32.dll", "comctl32.dll"})
+								files.emplace_back(file, component_directory / file);
+						raven::prepare_modules(std::move(files));
+					}
 					// An app of a package looks for its libraries in its package graph first: its own package, then the packages it depends on.
 					std::vector<std::filesystem::path> package_graph;
 					if (app_user_model_id)
@@ -801,12 +900,17 @@ int main(int argc, char **argv)
 							package_graph = raven::msix_package_graph(prefix, *app);
 					const auto source = [&](std::string_view name) -> std::optional<raven::ModuleBytes> {
 #ifdef RAVEN_OPENGL
-						if (entry->image.is_64 && raven::OpenGLBridge::enabled() && name == "opengl32.dll") return std::nullopt;
+						if (raven::OpenGLBridge::enabled() && name == "opengl32.dll") return std::nullopt;
 #endif
 						// The Windows Installer, the libraries it installs with and remote procedure calls are the runtime's components, whatever copies a program
 						// ships or an installer leaves in the system directory.
 						if (std::find(std::begin(raven::runtime_components), std::end(raven::runtime_components), name) != std::end(raven::runtime_components))
 							if (const auto component = component_directory / name; std::filesystem::exists(component))
+								return read_module(component.c_str());
+						// So is the C runtime, whose other libraries need what a copy a program ships lacks. A 32-bit program gets the 32-bit build.
+						if (name == "ucrtbase.dll")
+							if (const auto component = std::filesystem::read_symlink("/proc/self/exe").parent_path() / (entry->image.is_64 ? "ucrtbase.dll" : "ucrtbase32.dll");
+								std::filesystem::exists(component))
 								return read_module(component.c_str());
 						// A library an assembly of the context in effect declares comes from that assembly's folder before any other place, as
 						// Windows redirects it.
@@ -836,12 +940,6 @@ int main(int argc, char **argv)
 							std::end(raven::fallback_components))
 							if (const auto component = component_directory / name; std::filesystem::exists(component))
 								return read_module(component.c_str());
-						if (!selected && name=="ucrtbase.dll") {
-							// A 32-bit program gets the 32-bit build of the component.
-							const auto component = std::filesystem::read_symlink("/proc/self/exe").parent_path() / (entry->image.is_64 ? "ucrtbase.dll" : "ucrtbase32.dll");
-							if (std::filesystem::exists(component))
-								return read_module(component.c_str());
-						}
 						if (!selected)
 							if (const auto component = raven::graphics_component(name, entry->image.is_64))
 								return read_module(component->c_str());
@@ -877,25 +975,26 @@ int main(int argc, char **argv)
 					if (entry->image.is_64 && !modules.all().contains("raven-rtl.dll")) {
 						const auto component = std::filesystem::read_symlink("/proc/self/exe").parent_path() / "raven-rtl.dll";
 						if (std::filesystem::exists(component))
-							modules.add("raven-rtl.dll", read_file(component.c_str()));
+							modules.add("raven-rtl.dll", read_module(component));
 					}
-					// The libraries the program and the DLLs shipped beside it import, at once or lazily, by lowercase file name.
-					const auto imported_libraries = [&] {
-						std::set<std::string> names;
-						std::vector<std::string> pending;
-						const auto lower = [](std::string name) {
-							for (auto &character : name)
-								if (character >= 'A' && character <= 'Z')
-									character = static_cast<char>(character + ('a' - 'A'));
-							if (name.find('.') == name.npos)
-								name += ".dll";
-							return name;
-						};
-						const auto visit = [&](const std::vector<raven::PEImport> &imports) {
-							for (const auto &symbol : imports)
-								if (names.insert(lower(symbol.module)).second)
-									pending.push_back(lower(symbol.module));
-						};
+					// The libraries the program and the DLLs shipped beside it import, at once or lazily, by lowercase file name. They are read
+					// only as far as a question about them needs, as each is a file to open.
+					std::set<std::string> imported_libraries;
+					std::vector<std::string> pending;
+					const auto lower = [](std::string name) {
+						for (auto &character : name)
+							if (character >= 'A' && character <= 'Z')
+								character = static_cast<char>(character + ('a' - 'A'));
+						if (name.find('.') == name.npos)
+							name += ".dll";
+						return name;
+					};
+					const auto visit = [&](const std::vector<raven::PEImport> &imports) {
+						for (const auto &symbol : imports)
+							if (imported_libraries.insert(lower(symbol.module)).second)
+								pending.push_back(lower(symbol.module));
+					};
+					const auto visit_program = [&] {
 						for (const auto &item : modules.all()) {
 							visit(item.second->imports);
 							for (const auto &descriptor : item.second->image.delay_imports())
@@ -906,7 +1005,7 @@ int main(int argc, char **argv)
 						// every component, so only one that does not looks at the libraries beside it; so does a .NET program, whose
 						// assemblies fill its folder.
 						const bool assembly = entry->image.directories[14].address && entry->image.directories[14].size;
-						if (!names.contains("user32.dll") && !assembly) {
+						if (!imported_libraries.contains("user32.dll") && !assembly) {
 							std::error_code error;
 							size_t seen = 0;
 							for (const auto &item : std::filesystem::directory_iterator(std::filesystem::absolute(argv[first_file]).parent_path(), error)) {
@@ -926,40 +1025,46 @@ int main(int argc, char **argv)
 								}
 							}
 						}
-						// A file under an imported name that is not an image adds no names here; the loader reports it if the program
-						// loads it.
-						while (!pending.empty()) {
-							const auto name = pending.back();
-							pending.pop_back();
-							try {
-								if (const auto bytes = source(name)) {
-									const raven::PEImage image(*bytes);
-									visit(image.imports());
-									// A library the program loads lazily still needs its components in place.
-									for (const auto &descriptor : image.delay_imports())
-										visit(descriptor.imports);
-								}
-							} catch (const std::runtime_error &) {
+					};
+					const auto visit_next = [&] {
+						const auto name = pending.back();
+						pending.pop_back();
+						// A file under an imported name that is not an image adds no names here; the loader reports it if the program loads it.
+						try {
+							if (const auto bytes = source(name)) {
+								const raven::PEImage image(*bytes);
+								visit(image.imports());
+								// A library the program loads lazily still needs its components in place.
+								for (const auto &descriptor : image.delay_imports())
+									visit(descriptor.imports);
 							}
+						} catch (const std::runtime_error &) {
 						}
-						return names;
-					}();
+					};
 					// A .NET program reaches every system library through its runtime, which loads them as it needs them, and rundll32 and regsvr32 run a
 					// library they know nothing about: they get every component.
 					const bool managed = (entry->image.directories[14].address && entry->image.directories[14].size) ||
 						std::filesystem::path(argv[first_file]).filename() == "rundll32.exe" || std::filesystem::path(argv[first_file]).filename() == "regsvr32.exe";
 					const auto imports_any = [&](std::initializer_list<const char *> libraries) {
-						return managed || std::any_of(libraries.begin(), libraries.end(), [&](const char *library) {
+						const auto imported = [&](const char *library) {
 							const std::string_view wanted(library);
 							// A trailing '*' names a family of API set libraries.
 							if (wanted.ends_with('*'))
 								return std::any_of(imported_libraries.begin(), imported_libraries.end(), [&](const auto &name) { return name.starts_with(wanted.substr(0, wanted.size() - 1)); });
 							return imported_libraries.contains(std::string(wanted));
-						});
+						};
+						while (!managed && std::none_of(libraries.begin(), libraries.end(), imported)) {
+							if (pending.empty())
+								return false;
+							visit_next();
+						}
+						return true;
 					};
+					if (!managed)
+						visit_program();
 					if (imports_any({"opengl32.dll", "glu32.dll"})
 #ifdef RAVEN_OPENGL
-						&& !(entry->image.is_64 && raven::OpenGLBridge::enabled())
+						&& !raven::OpenGLBridge::enabled()
 #endif
 						)
 						if (const char *graphics = std::getenv("RAVEN_OPENGL_DIRECTORY"))
@@ -969,13 +1074,13 @@ int main(int argc, char **argv)
 									if (!file)
 										file = find_file(graphics, library);
 									if (file)
-										modules.add(library, read_file(file->c_str()));
+										modules.add(library, read_module(*file));
 								}
 					// The common controls component stands in for comctl32.dll when the program does not ship its own.
 					if (!modules.all().contains("comctl32.dll")) {
 						const auto component = component_directory / "comctl32.dll";
 						if (imports_any({"comctl32.dll", "user32.dll"}) && std::filesystem::exists(component))
-							modules.add("comctl32.dll", read_file(component.c_str()));
+							modules.add("comctl32.dll", read_module(component));
 					}
 					// Components that stand in for parts of system libraries are loaded beside the program that imports those libraries.
 					const auto load_component = [&](const char *file, std::initializer_list<const char *> libraries) {
@@ -983,7 +1088,7 @@ int main(int argc, char **argv)
 							return;
 						const auto component = component_directory / file;
 						if (imports_any(libraries) && std::filesystem::exists(component))
-							modules.add(file, read_file(component.c_str()));
+							modules.add(file, read_module(component));
 					};
 					// The user32 component supplies the built-in control classes and dialog manager to programs that use user32, and plays
 					// metafiles for those that use GDI.
@@ -998,9 +1103,9 @@ int main(int argc, char **argv)
 					// The setup API component: setup information files, file queues and cabinets, for the programs that import it and for
 					// installers, whose engines and the advpack they load import it later.
 					if (const auto setup = component_directory / "raven-setupapi.dll"; !modules.all().contains("raven-setupapi.dll") &&
-						std::filesystem::exists(setup) && (imports_any({"setupapi.dll", "advpack.dll"}) ||
-						raven::installer_like(entry->image, std::filesystem::path(argv[first_file]).filename().string())))
-						modules.add("raven-setupapi.dll", read_file(setup.c_str()));
+						std::filesystem::exists(setup) && (raven::installer_like(entry->image, std::filesystem::path(argv[first_file]).filename().string()) ||
+						imports_any({"setupapi.dll", "advpack.dll"})))
+						modules.add("raven-setupapi.dll", read_module(setup));
 					// Structured storage, the compound files installer packages are made of, and the memory streams of COM, which programs that
 					// import automation use too. It goes with the shell component, which imports ole32 itself: ole32 is then in the process from
 					// the start, and the libraries a program loads later, such as the Windows App SDK's XAML, find its streams there.
@@ -1008,24 +1113,24 @@ int main(int argc, char **argv)
 					// Automation (variants, safe arrays, BSTRs, type libraries) is the component's for every program: libraries loaded later, such
 					// as the XML component, use it as much as the program does.
 					if (const auto automation = component_directory / "oleaut32.dll"; !modules.all().contains("oleaut32.dll") && std::filesystem::exists(automation))
-						modules.add("oleaut32.dll", read_file(automation.c_str()));
+						modules.add("oleaut32.dll", read_module(automation));
 					// The multimedia component answers for winmm.dll's callbacks and sound in every program, as libraries that play sound load
 					// winmm.dll later as often as programs import it.
 					if (const auto multimedia = component_directory / "raven-winmm.dll"; !modules.all().contains("raven-winmm.dll") &&
 						std::filesystem::exists(multimedia))
-						modules.add("raven-winmm.dll", read_file(multimedia.c_str()));
+						modules.add("raven-winmm.dll", read_module(multimedia));
 					// The compression manager answers for msacm32.dll in every program, as libraries load it later as often as programs import it.
 					if (const auto acm = component_directory / "raven-msacm32.dll"; !modules.all().contains("raven-msacm32.dll") &&
 						std::filesystem::exists(acm))
-						modules.add("raven-msacm32.dll", read_file(acm.c_str()));
+						modules.add("raven-msacm32.dll", read_module(acm));
 					// So do the cryptographic messages of crypt32.dll.
 					if (const auto messages = component_directory / "raven-crypt32.dll"; !modules.all().contains("raven-crypt32.dll") &&
 						std::filesystem::exists(messages))
-						modules.add("raven-crypt32.dll", read_file(messages.c_str()));
+						modules.add("raven-crypt32.dll", read_module(messages));
 					// So does the part of the native API that stands on the Win32 one, which programs look up by name while they run.
 					if (const auto native_api = component_directory / "raven-ntdll.dll"; !modules.all().contains("raven-ntdll.dll") &&
 						std::filesystem::exists(native_api))
-						modules.add("raven-ntdll.dll", read_file(native_api.c_str()));
+						modules.add("raven-ntdll.dll", read_module(native_api));
 					if (entry->image.is_64)
 						load_component("ucrtbase.dll", {"ucrtbase.dll", "api-ms-win-crt-*"});
 					raven::DesktopPresentation presentation;
@@ -1053,6 +1158,7 @@ int main(int argc, char **argv)
 							u"C:\\Windows\\System32\\")+raven::from_utf8(runtime_file.filename().string()) : paths.dos(runtime_file);
 						launch=raven::NativeLaunch{image,raven::launch_command_line(image,arguments)};
 						launch->suspended_fd = suspended_fd;
+						launch->before_start = before_start;
 						if (command_line_text) launch->command_line=raven::from_utf8(*command_line_text);
 						if (directory_text) launch->directory=raven::from_utf8(*directory_text);
 						if (app_user_model_id) launch->app_user_model_id=raven::from_utf8(*app_user_model_id);
@@ -1103,10 +1209,10 @@ int main(int argc, char **argv)
 							inherited_stdio=true;
 						if (inherited_stdio) launch->standard_fds={0,1,guest_error_fd};
 					}
-					if (!entry->image.is_64)
-						return native_result(raven::run_native_process_x86(modules, *entry, bootstrap.string(), timeout, launch, presentation, source),true,inherited_stdio);
 					raven::end_with_process();
-					return native_result(raven::run_native_process(modules, *entry, bootstrap.string(), timeout, source, debug,presentation,launch),true,inherited_stdio);
+					if (!entry->image.is_64)
+						return last_result(raven::run_native_process_x86(modules, *entry, bootstrap.string(), timeout, launch, presentation, source),inherited_stdio);
+					return last_result(raven::run_native_process(modules, *entry, bootstrap.string(), timeout, source, debug,presentation,launch),inherited_stdio);
 				}
 				return native_result(raven::run_native_modules(modules, *entry, bootstrap.string(), std::chrono::seconds(5)));
 #else

@@ -12,18 +12,13 @@ namespace {
 using Export = NativeX86System::Export;
 
 constexpr std::array exported{
-	Export{"kernel32.dll", "WaitOnAddress", 4}, Export{"kernel32.dll", "WakeByAddressSingle", 1},
-	Export{"kernel32.dll", "WakeByAddressAll", 1}, Export{"kernel32.dll", "TlsAlloc", 0}, Export{"kernel32.dll", "TlsFree", 1},
+	Export{"kernel32.dll", "TlsAlloc", 0}, Export{"kernel32.dll", "TlsFree", 1},
 	Export{"kernel32.dll", "TlsGetValue", 1}, Export{"kernel32.dll", "TlsSetValue", 2},
 	Export{"kernel32.dll", "GetCurrentThread", 0}, Export{"kernel32.dll", "SuspendThread", 1},
-	Export{"kernel32.dll", "GetThreadContext", 2}, Export{"kernel32.dll", "SetThreadContext", 2},
-	Export{"kernel32.dll", "GetProcessAffinityMask", 3},
-	Export{"kernel32.dll", "SetProcessAffinityMask", 2}, Export{"kernel32.dll", "GetSystemInfo", 1}, Export{"kernel32.dll", "VirtualQuery", 3},
+	Export{"kernel32.dll", "VirtualQuery", 3},
 	Export{"kernel32.dll", "DuplicateHandle", 7}, Export{"kernel32.dll", "VirtualQueryEx", 4}, Export{"kernel32.dll", "SetProcessDEPPolicy", 1},
 	Export{"kernel32.dll", "CompareObjectHandles", 2}, Export{"ntdll.dll", "NtCompareObjects", 2},
-	Export{"user32.dll", "ChangeDisplaySettingsExW", 5},
-	Export{"user32.dll", "SetProcessDPIAware", 0},
-	Export{"advapi32.dll", "AllocateLocallyUniqueId", 1}, Export{"advapi32.dll", "RegNotifyChangeKeyValue", 5},
+	Export{"advapi32.dll", "RegNotifyChangeKeyValue", 5},
 	Export{"setupapi.dll", "SetupDiEnumDeviceInterfaces", 5}, Export{"setupapi.dll", "SetupDiGetClassDevsW", 4},
 	Export{"setupapi.dll", "SetupDiGetDeviceInterfaceDetailW", 6}, Export{"setupapi.dll", "SetupDiOpenDevRegKey", 6},
 };
@@ -65,26 +60,7 @@ bool NativeX86System::dispatch(std::string_view name)
 		environment.set_last_error(error);
 		process.return_api(value);
 	};
-	if (name == "WaitOnAddress") {
-		// The waiter wakes once the memory no longer holds the value it compared with, so the wake calls need do nothing.
-		const auto size = uint32_t(args[2]);
-		if (size != 1 && size != 2 && size != 4 && size != 8) {
-			fail(87);
-			return true;
-		}
-		const uint64_t address = uint32_t(args[0]);
-		const auto expected = process.read_memory(uint32_t(args[1]), size);
-		std::optional<std::chrono::steady_clock::time_point> wake;
-		if (uint32_t(args[3]) != UINT32_MAX)
-			wake = std::chrono::steady_clock::now() + std::chrono::milliseconds(uint32_t(args[3]));
-		if (!threads.block([this, address, size, expected] { return process.read_memory(address, size) != expected; }, wake, false, true)) {
-			fail(1460);
-			return true;
-		}
-		process.return_api(1);
-	} else if (name == "WakeByAddressSingle" || name == "WakeByAddressAll") {
-		process.return_api(0);
-	} else if (name == "TlsAlloc") {
+	if (name == "TlsAlloc") {
 		const auto free = std::find(tls_used.begin(), tls_used.end(), false);
 		if (free == tls_used.end()) {
 			fail(1168, UINT32_MAX);
@@ -100,10 +76,9 @@ bool NativeX86System::dispatch(std::string_view name)
 			tls_used[index] = false;
 			for (auto &[thread, values] : tls_values)
 				values.erase(index);
-			if (index < 64) {
-				const uint32_t zero = 0;
-				process.write_memory(environment.teb() + 0xe10 + index * 4, std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(&zero), 4));
-			}
+			if (index < 64)
+				for (const auto block : threads.thread_blocks())
+					write32(block + 0xe10 + index * 4, 0);
 			process.return_api(1);
 		}
 	} else if (name == "TlsGetValue") {
@@ -112,6 +87,10 @@ bool NativeX86System::dispatch(std::string_view name)
 			fail(87);
 		} else {
 			environment.set_last_error(0);
+			if (index < 64) {
+				process.return_api(read32(environment.teb() + 0xe10 + index * 4));
+				return true;
+			}
 			const auto &values = tls_values[threads.current_id()];
 			const auto found = values.find(index);
 			process.return_api(found == values.end() ? 0 : found->second);
@@ -121,14 +100,12 @@ bool NativeX86System::dispatch(std::string_view name)
 		if (index >= tls_used.size() || !tls_used[index]) {
 			fail(87);
 		} else {
-			tls_values[threads.current_id()][index] = uint32_t(args[1]);
-			// The first 64 slots also live in the thread's TEB, TlsSlots at 0xe10, where code that reads its slot through fs: finds them, as
-			// the .NET runtime's thread lookups do.
-			if (index < 64) {
-				const auto value = uint32_t(args[1]);
-				process.write_memory(environment.teb() + 0xe10 + index * 4,
-					std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(&value), 4));
-			}
+			// The first 64 slots live in the thread's TEB, TlsSlots at 0xe10, where the guest's own functions and code that reads its slot
+			// through fs: find them, as the .NET runtime's thread lookups do.
+			if (index < 64)
+				write32(environment.teb() + 0xe10 + index * 4, uint32_t(args[1]));
+			else
+				tls_values[threads.current_id()][index] = uint32_t(args[1]);
 			process.return_api(1);
 		}
 	} else if (name == "GetCurrentThread") {
@@ -144,24 +121,6 @@ bool NativeX86System::dispatch(std::string_view name)
 			else
 				process.return_api(previous);
 		}
-	} else if (name == "GetThreadContext" || name == "SetThreadContext") {
-		fail(50);
-	} else if (name == "GetProcessAffinityMask") {
-		if (args[1])
-			write32(args[1], 0xf);
-		if (args[2])
-			write32(args[2], 0xf);
-		process.return_api(1);
-	} else if (name == "SetProcessAffinityMask") {
-		process.return_api(1);
-	} else if (name == "GetSystemInfo") {
-		std::vector<uint8_t> info(36);
-		const uint32_t fields[] = {0, 4096, 0x10000, 0x7ffeffff, 0xf, 4, 586, 65536, 0x0a000006};
-		for (size_t index = 0; index < 9; ++index)
-			for (size_t byte = 0; byte < 4; ++byte)
-				info[index * 4 + byte] = uint8_t(fields[index] >> (byte * 8));
-		process.write_memory(args[0], info);
-		process.return_api(0);
 	} else if (name == "VirtualQuery" || name == "VirtualQueryEx") {
 		// The shared process API queries other processes through their owner's channel.
 		const bool other = name == "VirtualQueryEx" && args[0] != 0xffffffffULL;
@@ -210,15 +169,6 @@ bool NativeX86System::dispatch(std::string_view name)
 			fail(status == 0xc0000008U ? 6 : 1656);
 		else
 			process.return_api(1);
-	} else if (name == "ChangeDisplaySettingsExW") {
-		// A mode change is accepted without changing anything: the host shows the program's window at its own size.
-		process.return_api(0);
-	} else if (name == "SetProcessDPIAware") {
-		process.return_api(1);
-	} else if (name == "AllocateLocallyUniqueId") {
-		write32(args[0], unique_counter++);
-		write32(args[0] + 4, 0);
-		process.return_api(1);
 	} else if (name == "RegNotifyChangeKeyValue") {
 		process.return_api(0);
 	} else if (name == "SetupDiEnumDeviceInterfaces") {

@@ -17,19 +17,15 @@ static INT twips_to_pixels(INT twips, INT dpi)
 	return MulDiv(twips, dpi, 1440);
 }
 
-HFONT re_create_font(const CHARFORMAT2W *format, HDC dc, const re_editor *editor)
+static LOGFONTW font_of(const CHARFORMAT2W *format, INT dpi, const re_editor *editor)
 {
 	LOGFONTW description;
 	memset(&description, 0, sizeof(description));
-	INT dpi = re_dpi(editor, dc, LOGPIXELSY);
-	if (dpi <= 0)
-		dpi = 96;
 	INT height = twips_to_pixels(format->yHeight, dpi);
 	// Sub- and superscript shrink, as the zoom scales.
 	if (format->dwEffects & (CFE_SUBSCRIPT | CFE_SUPERSCRIPT))
 		height = height * 2 / 3;
-	if (editor)
-		height = re_zoomed(editor, height);
+	height = re_zoomed(editor, height);
 	description.lfHeight = -height;
 	description.lfWeight = format->wWeight ? format->wWeight : (format->dwEffects & CFE_BOLD ? FW_BOLD : FW_NORMAL);
 	if ((format->dwEffects & CFE_BOLD) && description.lfWeight < FW_BOLD)
@@ -39,18 +35,29 @@ HFONT re_create_font(const CHARFORMAT2W *format, HDC dc, const re_editor *editor
 	description.lfStrikeOut = !!(format->dwEffects & CFE_STRIKEOUT);
 	description.lfCharSet = format->bCharSet;
 	description.lfPitchAndFamily = format->bPitchAndFamily;
-	lstrcpynW(description.lfFaceName, format->szFaceName, LF_FACESIZE);
-	return CreateFontIndirectW(&description);
+	for (INT i = 0; i < LF_FACESIZE - 1 && format->szFaceName[i]; i++)
+		description.lfFaceName[i] = format->szFaceName[i];
+	return description;
 }
+
+// A font the text was measured with, and how wide the characters met so far are in it: -1 for the others.
+typedef struct
+{
+	LOGFONTW description;
+	HFONT handle;
+	TEXTMETRICW metrics;
+	SHORT widths[256];
+} measured_font;
 
 // The text as measured or painted: the password character hides it all, and tabs do not go to the font.
 typedef struct
 {
 	HDC dc;
 	re_editor *editor;
-	HFONT font, previous;
-	INT run;
-	TEXTMETRICW metrics;
+	HFONT previous;
+	INT run, dpi;
+	measured_font fonts[4], *font;
+	INT font_count, next_font;
 } measure;
 
 static void measure_begin(measure *state, HDC dc, re_editor *editor)
@@ -60,30 +67,68 @@ static void measure_begin(measure *state, HDC dc, re_editor *editor)
 	state->font = NULL;
 	state->previous = NULL;
 	state->run = -1;
+	state->dpi = re_dpi(editor, dc, LOGPIXELSY);
+	state->font_count = state->next_font = 0;
 }
 
 static void measure_font(measure *state, INT run)
 {
 	if (state->run == run)
 		return;
-	HFONT font = re_create_font(&state->editor->doc.runs[run].format, state->dc, state->editor);
-	HFONT old = SelectObject(state->dc, font);
+	state->run = run;
+	const LOGFONTW description = font_of(&state->editor->doc.runs[run].format, state->dpi, state->editor);
+	measured_font *font = state->fonts;
+	while (font < state->fonts + state->font_count && memcmp(&font->description, &description, sizeof(description)))
+		font++;
+	if (font == state->font)
+		return;
+	const BOOL known = font < state->fonts + state->font_count;
+	HFONT dropped = NULL;
+	if (!known) {
+		if (state->font_count < (INT)ARRAYSIZE(state->fonts)) {
+			state->font_count++;
+		} else {
+			font = &state->fonts[state->next_font];
+			state->next_font = (state->next_font + 1) % (INT)ARRAYSIZE(state->fonts);
+			dropped = font->handle;
+		}
+		font->description = description;
+		font->handle = CreateFontIndirectW(&description);
+		memset(font->widths, 0xff, sizeof(font->widths));
+	}
+	HFONT old = SelectObject(state->dc, font->handle);
 	if (!state->previous)
 		state->previous = old;
-	if (state->font)
-		DeleteObject(state->font);
+	if (dropped)
+		DeleteObject(dropped);
+	if (!known)
+		GetTextMetricsW(state->dc, &font->metrics);
 	state->font = font;
-	state->run = run;
-	GetTextMetricsW(state->dc, &state->metrics);
+}
+
+// How wide characters of the font in use are. Laying out asks for one at a time.
+static INT text_width(measure *state, const WCHAR *text, INT count)
+{
+	SIZE size;
+	SHORT *known = count == 1 && *text < ARRAYSIZE(state->font->widths) ? &state->font->widths[*text] : NULL;
+	if (known && *known >= 0)
+		return *known;
+	if (!GetTextExtentPoint32W(state->dc, text, count, &size))
+		return 0;
+	if (known && size.cx <= SHRT_MAX)
+		*known = (SHORT)size.cx;
+	return size.cx;
 }
 
 static void measure_end(measure *state)
 {
 	if (state->previous)
 		SelectObject(state->dc, state->previous);
-	if (state->font)
-		DeleteObject(state->font);
-	state->font = state->previous = NULL;
+	for (INT i = 0; i < state->font_count; i++)
+		DeleteObject(state->fonts[i].handle);
+	state->font_count = 0;
+	state->font = NULL;
+	state->previous = NULL;
 }
 
 static INT default_tab_width(const measure *state)
@@ -137,15 +182,10 @@ static INT stretch_width(measure *state, INT start, INT count, const PARAFORMAT2
 				j++;
 			if (j == i)
 				j = i + 1;
-			SIZE size;
-			if (state->editor->password) {
-				WCHAR hidden = state->editor->password;
-				GetTextExtentPoint32W(state->dc, &hidden, 1, &size);
-				size.cx *= j - i;
-			} else {
-				GetTextExtentPoint32W(state->dc, doc->text + start + i, j - i, &size);
-			}
-			x += size.cx;
+			if (state->editor->password)
+				x += text_width(state, &state->editor->password, 1) * (j - i);
+			else
+				x += text_width(state, doc->text + start + i, j - i);
 			i = j;
 		}
 		start += take;
@@ -237,10 +277,10 @@ void re_layout_document(re_editor *editor, HDC dc, re_layout *out, INT width, IN
 			INT ascent = 0, descent = 0;
 			for (INT i = re_doc_run_at(doc, at); i < doc->run_count && doc->runs[i].start < at + count; i++) {
 				measure_font(&state, i);
-				if (state.metrics.tmAscent > ascent)
-					ascent = state.metrics.tmAscent;
-				if (state.metrics.tmDescent > descent)
-					descent = state.metrics.tmDescent;
+				if (state.font->metrics.tmAscent > ascent)
+					ascent = state.font->metrics.tmAscent;
+				if (state.font->metrics.tmDescent > descent)
+					descent = state.font->metrics.tmDescent;
 			}
 			// An object stands on the baseline.
 			for (INT i = at; i < at + count; i++) {
@@ -477,12 +517,12 @@ static void draw_piece(re_editor *editor, re_canvas *canvas, measure *state, con
 	INT run = re_doc_run_at(doc, start);
 	const CHARFORMAT2W *format = &doc->runs[run].format;
 	measure_font(state, run);
-	INT baseline = top + line->ascent - state->metrics.tmAscent;
+	INT baseline = top + line->ascent - state->font->metrics.tmAscent;
 	INT dpi = re_dpi(editor, state->dc, LOGPIXELSY);
 	if (format->dwEffects & CFE_SUBSCRIPT)
-		baseline += state->metrics.tmHeight / 3;
+		baseline += state->font->metrics.tmHeight / 3;
 	if (format->dwEffects & CFE_SUPERSCRIPT)
-		baseline -= state->metrics.tmHeight / 3;
+		baseline -= state->font->metrics.tmHeight / 3;
 	baseline -= re_zoomed(editor, twips_to_pixels(format->yOffset, dpi > 0 ? dpi : 96));
 	COLORREF fore = selected ? GetSysColor(COLOR_HIGHLIGHTTEXT) : text_color(editor, format);
 	COLORREF back = selected ? GetSysColor(COLOR_HIGHLIGHT) : format->crBackColor;

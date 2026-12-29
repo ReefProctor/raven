@@ -5,6 +5,7 @@
 
 #include <string_view>
 #include <string>
+#include <functional>
 #include <optional>
 #include <array>
 #include <map>
@@ -23,6 +24,9 @@ struct NativeStartup {
 	uint32_t flags = 0;
 	uint16_t show_window = 1;
 	std::vector<uint8_t> runtime_data;
+	// The terminal that is the console of the program, a descriptor of the runtime that starts it; -1 for that runtime's own. It is
+	// handed over on its own, not with the rest.
+	int terminal = -1;
 };
 
 // What a program tells the one it starts about how to begin, without the title, as bytes for the runtime that runs it.
@@ -46,6 +50,8 @@ struct NativeLaunch {
 	std::u16string app_user_model_id;
 	// The address an app of a package was started with through its protocol.
 	std::u16string activation_uri;
+	// What the program waits for once its process is made and before anything of it runs, if anything.
+	std::function<void()> before_start;
 };
 
 // Initial x64 thread fields only. Mappings belong to the process and survive this view.

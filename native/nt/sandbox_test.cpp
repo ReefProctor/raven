@@ -42,6 +42,10 @@ int main()
 
 	check(sandbox.access(root / "home/user/Documents") == Access::write, "the granted folder cannot be written");
 	check(sandbox.access(root / "home/user/Documents/letters/new.txt") == Access::write, "a new file in the granted folder cannot be made");
+	check(sandbox.access(root / "home/user/Documents/new/deeper/file.txt") == Access::write, "a new folder in the granted folder cannot be made");
+	check(sandbox.access(root / "house/user/Documents/new.txt") == Access::write, "a new file by another name of the folder is refused");
+	check(sandbox.access(root / "home/user/Documents/keys/new") == Access::none, "a new file behind a link leads out of a granted folder");
+	check(sandbox.access(root / "home/user/Documents/new/../../.ssh/new") == Access::none, "a parent step below a new folder leads out");
 	check(sandbox.access(root / "home/user/Pictures/cat.png") == Access::read, "the file granted for reading differs");
 	check(sandbox.access(root / "home/user/Pictures") == Access::traverse, "the folder of a granted file does not lead to it");
 	check(sandbox.access(root / "home/user/Pictures/dog.png") == Access::none, "a file beside a granted one is reachable");
@@ -74,6 +78,23 @@ int main()
 	// A program that is running sees a grant recorded meanwhile.
 	check(dialog.record(root / "home/user/.ssh", true, u"C:\\Tools\\Other.exe"), "the second grant is not recorded");
 	check(other.access(root / "home/user/.ssh/id") == Access::write, "a grant recorded while the program runs is not seen");
+	// A file on the command line of a second start is the first one's too, which already runs; a folder is for one run alone.
+	raven::Sandbox first, second;
+	for (auto *start : {&first, &second}) {
+		start->set_program(u"C:\\Tools\\Reader.exe");
+		start->load(root / "prefix");
+	}
+	std::ofstream(root / "home/user/Pictures/dog.png") << "dog";
+	check(first.access(root / "home/user/Pictures/dog.png") == Access::none, "the first start sees a file nobody gave it");
+	second.hand_over(root / "home/user/Pictures/dog.png");
+	second.hand_over(root / "home/user/.ssh");
+	check(first.access(root / "home/user/Pictures/dog.png") == Access::write, "the first start does not see the file of the second");
+	check(second.access(root / "home/user/.ssh") == Access::write && first.access(root / "home/user/.ssh/id") == Access::none,
+		"a folder of one start is granted to the other");
+	const auto split = root / "home/user/a\nwrite ";
+	std::filesystem::create_directories(split);
+	std::ofstream(split / "x") << "x";
+	check(!dialog.record(split / "x", true, u"C:\\Tools\\Reader.exe"), "a name with a line's end is recorded");
 	// A "write" line grants every program; a program's own line and a grant for this run grant only that program.
 	raven::Sandbox run;
 	run.grant(root / "home/user/Pictures", true);
@@ -90,6 +111,24 @@ int main()
 	for (; std::getline(log, line); ++lines)
 		last = line;
 	check(lines == 4 && last.ends_with("\topen\t" + (root / "home/user/.ssh/id").string()), "the refusals are not logged");
+	// A program can put a link in the place of the log: the line of a refusal must not reach the file the link names.
+	const auto log_file = root / "prefix/sandbox.log", kept = root / "prefix/kept.log", outside_file = root / "home/user/profile";
+	std::filesystem::rename(log_file, kept);
+	std::ofstream(outside_file) << "own";
+	const auto untouched = [&] { return std::filesystem::file_size(outside_file) == 3; };
+	std::filesystem::create_symlink(outside_file, log_file);
+	sandbox.refuse("/x", "open");
+	check(untouched(), "a refusal is written through a symbolic link");
+	std::filesystem::remove(log_file);
+	std::filesystem::create_hard_link(outside_file, log_file);
+	sandbox.refuse("/x", "open");
+	check(untouched(), "a refusal is written through a hard link");
+	std::filesystem::remove(log_file);
+	std::filesystem::remove(outside_file);
+	sandbox.refuse("/x\ny", "open");
+	std::ifstream single(log_file);
+	check(std::getline(single, line) && line.ends_with("/x?y") && !std::getline(single, line), "a refused name writes lines of its own");
+	std::filesystem::rename(kept, log_file);
 
 	// Without the network a program reaches only the computer itself, and a refused address is logged.
 	sockaddr_in outside{}, loopback{};
@@ -139,7 +178,8 @@ int main()
 				return file.path();
 		return std::filesystem::path();
 	};
-	std::ofstream(root / "prefix/sandbox.conf", std::ios::trunc) << "link NXM\nlink ../x\nlink ravtest\n";
+	std::ofstream(root / "prefix/sandbox.conf", std::ios::trunc) << "link NXM\nlink ../x\nlink ravtest\nbridge raven.echo-1\nbridge ../x\n";
+	check(other.bridge(u"Raven.ECHO-1") == "raven.echo-1" && other.bridge(u"raven.echo-12").empty() && other.bridge(u"../x").empty(), "the host bridges differ");
 	check(other.links() == std::vector<std::string>{"nxm", "ravtest"}, "the kinds of address the desktop may hand in differ");
 	other.publish_links();
 	check(entry().empty(), "an entry is written for a kind no program registered");

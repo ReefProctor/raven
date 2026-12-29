@@ -1,9 +1,14 @@
 #include "api.h"
 
+#include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <new>
 #include <stdexcept>
+#include <system_error>
 
 namespace raven {
 
@@ -17,6 +22,41 @@ bool memory_error(const std::runtime_error &failure)
 
 }
 
+uint32_t windows_error(int error)
+{
+	switch (error) {
+	case ENOENT: return 2;
+	case ENOTDIR: return 3;
+	case EACCES: case EPERM: case EROFS: case EISDIR: return 5;
+	case EEXIST: return 80;
+	case ENOTEMPTY: return 145;
+	case ENOSPC: case EDQUOT: return 112;
+	case EMFILE: case ENFILE: return 4;
+	case ENAMETOOLONG: return 206;
+	case EXDEV: return 17;
+	case EBUSY: case ETXTBSY: return 32;
+	case EINVAL: return 87;
+	case EBADF: return 6;
+	default: return 31;
+	}
+}
+
+std::optional<uint32_t> call_failure(const std::exception &failure, std::string_view name)
+{
+	std::optional<uint32_t> error;
+	if (const auto *system = dynamic_cast<const std::system_error *>(&failure))
+		error = windows_error(system->code().value());
+	else if (dynamic_cast<const std::bad_alloc *>(&failure) || dynamic_cast<const std::length_error *>(&failure))
+		error = 8;
+	else if (dynamic_cast<const std::out_of_range *>(&failure))
+		error = 1359;
+	else if (const auto *runtime = dynamic_cast<const std::runtime_error *>(&failure); runtime && memory_error(*runtime))
+		return 998;
+	if (error)
+		std::fprintf(stderr, "raven: %.*s failed: %s\n", int(name.size()), name.data(), failure.what());
+	return error;
+}
+
 ApiCall::ApiCall(NativeProcess &process, NativeEnvironment &environment, std::vector<uint64_t> arguments)
 	: process(process), environment(environment), arguments(std::move(arguments)) {}
 
@@ -25,6 +65,8 @@ ApiCall ApiCall::with(std::vector<uint64_t> words) const
 	ApiCall made = *this;
 	made.arguments = std::move(words);
 	made.result = 0;
+	made.declined_call = false;
+	made.inner_call = true;
 	return made;
 }
 
@@ -166,6 +208,23 @@ std::vector<uint8_t> ApiCall::read(uint64_t address, size_t size) const
 	}
 }
 
+void ApiCall::read_into(uint64_t address, void *into, size_t size) const
+{
+	if (!size)
+		return;
+	if (const auto *loan = lent_at(address, size)) {
+		std::memcpy(into, loan, size);
+		return;
+	}
+	if (alone) {
+		if (!process.read_alone(address, into, size))
+			throw ApiNeedsTurn{};
+		return;
+	}
+	const auto bytes = read(address, size);
+	std::memcpy(into, bytes.data(), size);
+}
+
 void ApiCall::write(uint64_t address, std::span<const uint8_t> bytes) const
 {
 	if (bytes.empty())
@@ -207,9 +266,11 @@ std::u16string ApiCall::wide(uint64_t address, size_t limit) const
 	while (text.size() <= limit) {
 		const uint64_t at_address = address + text.size() * 2;
 		const size_t room = readable(at_address, 4096 - at_address % 4096);
-		// A character that lies across two pages is read whole.
-		const auto bytes = read(at_address, std::max<size_t>(room & ~size_t(1), 2));
-		for (size_t at = 0; at + 1 < bytes.size(); at += 2) {
+		// A character that lies across two pages is read whole. Most text is short, so little is read at first.
+		std::array<uint8_t, 4096> bytes;
+		const size_t size = std::max<size_t>(std::min<size_t>(room, text.empty() ? 256 : bytes.size()) & ~size_t(1), 2);
+		read_into(at_address, bytes.data(), size);
+		for (size_t at = 0; at < size; at += 2) {
 			const char16_t character = char16_t(bytes[at] | bytes[at + 1] << 8);
 			if (!character)
 				return text;
@@ -225,15 +286,25 @@ std::string ApiCall::narrow(uint64_t address, size_t limit) const
 	std::string text;
 	while (text.size() <= limit) {
 		const size_t room = readable(address + text.size(), 4096 - (address + text.size()) % 4096);
-		const auto bytes = read(address + text.size(), room);
-		for (const auto byte : bytes) {
-			if (!byte)
+		std::array<uint8_t, 4096> bytes;
+		const size_t size = std::min<size_t>(room, text.empty() ? 256 : bytes.size());
+		read_into(address + text.size(), bytes.data(), size);
+		for (size_t at = 0; at < size; ++at) {
+			if (!bytes[at])
 				return text;
-			text.push_back(char(byte));
+			text.push_back(char(bytes[at]));
 		}
 	}
 	trace_long_string(address, limit);
 	throw ApiFault{};
+}
+
+std::u16string ApiCall::counted(uint64_t address, size_t length) const
+{
+	const auto bytes = read(address, length * 2);
+	std::u16string text(length, 0);
+	std::memcpy(text.data(), bytes.data(), bytes.size());
+	return text;
 }
 
 size_t ApiCall::put_wide(uint64_t address, std::u16string_view text, size_t capacity) const
@@ -265,45 +336,77 @@ void ApiRegistry::add(std::string_view name, uint32_t arguments, ApiHandler hand
 void ApiRegistry::wrap(std::string_view name, uint32_t arguments, std::function<void(ApiCall &, const ApiHandler &)> handler)
 {
 	auto &entry = entries.try_emplace(std::string(name), Entry{arguments, nullptr, adding_kernel, adding_desktop}).first->second;
-	auto previous = entry.handler ? std::move(entry.handler) : ApiHandler([](ApiCall &) { throw ApiDeclined{}; });
+	auto previous = entry.handler ? std::move(entry.handler) : ApiHandler([](ApiCall &call) {
+		if (call.inner())
+			throw ApiDeclined{};
+		call.decline();
+	});
 	entry.handler = [previous = std::move(previous), handler = std::move(handler)](ApiCall &call) { handler(call, previous); };
+}
+
+struct ApiRegistry::Later {
+	bool (*named)(std::string_view name);
+	std::function<void(ApiRegistry &)> fill;
+	std::once_flag filled;
+	ApiRegistry registry;
+};
+
+void ApiRegistry::later(bool (*named)(std::string_view name), std::function<void(ApiRegistry &)> fill)
+{
+	if (late)
+		throw std::logic_error("a registry keeps one family of calls for later");
+	late = std::make_shared<Later>();
+	late->named = named;
+	late->fill = std::move(fill);
+	late->registry.adding_kernel = adding_kernel;
+	late->registry.adding_desktop = adding_desktop;
+}
+
+const ApiRegistry::Entry *ApiRegistry::entry(std::string_view name) const
+{
+	if (const auto found = entries.find(name); found != entries.end())
+		return &found->second;
+	if (!late || !late->named(name))
+		return nullptr;
+	std::call_once(late->filled, [&] { late->fill(late->registry); });
+	return late->registry.entry(name);
 }
 
 bool ApiRegistry::kernel(std::string_view name) const
 {
-	const auto found = entries.find(std::string(name));
-	return found != entries.end() && found->second.kernel;
+	const auto *found = entry(name);
+	return found && found->kernel;
 }
 
 bool ApiRegistry::desktop(std::string_view name) const
 {
-	const auto found = entries.find(std::string(name));
-	return found != entries.end() && found->second.desktop;
+	const auto *found = entry(name);
+	return found && found->desktop;
 }
 
 std::optional<std::pair<uint32_t,ApiHandler>> ApiRegistry::find(std::string_view name) const
 {
-	const auto found = entries.find(std::string(name));
-	if (found == entries.end())
+	const auto *found = entry(name);
+	if (!found)
 		return std::nullopt;
-	return std::make_pair(found->second.arguments, found->second.handler);
+	return std::make_pair(found->arguments, found->handler);
 }
 
 const ApiHandler &ApiRegistry::handler(std::string_view name) const
 {
-	const auto found = entries.find(std::string(name));
-	if (found == entries.end())
+	const auto *found = entry(name);
+	if (!found)
 		throw std::logic_error("no handler is registered for " + std::string(name));
-	return found->second.handler;
+	return found->handler;
 }
 
 thread_local const char *api_in_progress = "";
 
 bool ApiRegistry::dispatch(NativeProcess &process, NativeEnvironment &environment, std::string_view name, bool widen_handles) const
 {
-	const auto found = entries.find(std::string(name));
+	const auto found = entries.find(name);
 	if (found == entries.end())
-		return false;
+		return entry(name) && late->registry.dispatch(process, environment, name, widen_handles);
 	auto words = process.api_arguments(found->second.arguments);
 	if (widen_handles)
 		for (auto &word : words)
@@ -327,7 +430,14 @@ bool ApiRegistry::dispatch(NativeProcess &process, NativeEnvironment &environmen
 		call.fail(error);
 	} catch (const ApiDeclined &) {
 		return false;
+	} catch (const std::exception &failure) {
+		const auto error = call_failure(failure, name);
+		if (!error)
+			throw;
+		call.fail(*error);
 	}
+	if (call.declined())
+		return false;
 	process.return_api(call.result);
 	return true;
 }

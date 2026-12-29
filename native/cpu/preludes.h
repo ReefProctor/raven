@@ -33,6 +33,7 @@ extern "C" const uint8_t raven_nt_syscall[], raven_nt_syscall_service[], raven_n
 	raven_prelude_menu_submenu_end[], raven_prelude_menu_id[], raven_prelude_menu_id_end[], raven_prelude_menu_state[],
 	raven_prelude_menu_state_end[], raven_prelude_menu_string[], raven_prelude_menu_string_end[], raven_prelude_bitmap_object[],
 	raven_prelude_bitmap_object_end[], raven_prelude_muldiv[], raven_prelude_muldiv_end[], raven_prelude_offset_rect[],
+	raven_prelude_counter_frequency[], raven_prelude_counter_frequency_end[], raven_prelude_next_file[], raven_prelude_next_file_end[],
 	raven_prelude_offset_rect_end[], raven_prelude_set_rect[], raven_prelude_set_rect_end[], raven_prelude_intersect_rect[],
 	raven_prelude_intersect_rect_end[], raven_prelude_window_theme[], raven_prelude_window_theme_end[], raven_prelude_file_name[],
 	raven_prelude_file_name_end[], raven_prelude_call_procedure[], raven_prelude_call_procedure_end[], raven_prelude_own_thread_send[],
@@ -41,6 +42,13 @@ extern "C" const uint8_t raven_nt_syscall[], raven_nt_syscall_service[], raven_n
 	raven_prelude_message_filter[], raven_prelude_message_filter_end[], raven_prelude_desktop_window[], raven_prelude_desktop_window_end[],
 	raven_prelude_accelerator[], raven_prelude_accelerator_end[], raven_prelude_dc_text_color[], raven_prelude_dc_text_color_end[],
 	raven_prelude_dc_background_color[], raven_prelude_dc_background_color_end[], raven_prelude_dc_background_mode[],
+	raven_prelude_drawn_move[], raven_prelude_drawn_move_rounds[], raven_prelude_drawn_move_end[],
+	raven_prelude_drawn_line[], raven_prelude_drawn_line_rounds[], raven_prelude_drawn_line_end[],
+	raven_prelude_drawn_copy[], raven_prelude_drawn_copy_rounds[], raven_prelude_drawn_copy_end[],
+	raven_prelude_drawn_paint[], raven_prelude_drawn_paint_rounds[], raven_prelude_drawn_paint_end[],
+	raven_prelude_drawn_fill[], raven_prelude_drawn_fill_rounds[], raven_prelude_drawn_fill_end[],
+	raven_prelude_drawn_text[], raven_prelude_drawn_text_rounds[], raven_prelude_drawn_text_end[],
+	raven_prelude_drawn_text_extended[], raven_prelude_drawn_text_extended_rounds[], raven_prelude_drawn_text_extended_end[],
 	raven_prelude_dc_background_mode_end[], raven_prelude_dc_text_align[], raven_prelude_dc_text_align_end[], raven_prelude_dc_to_device[],
 	raven_prelude_dc_to_device_end[], raven_prelude_dc_to_logical[], raven_prelude_dc_to_logical_end[], raven_prelude_dc_get_text_color[],
 	raven_prelude_dc_get_text_color_end[], raven_prelude_dc_get_background_color[], raven_prelude_dc_get_background_color_end[],
@@ -69,6 +77,7 @@ extern "C" const uint8_t raven_nt_syscall[], raven_nt_syscall_service[], raven_n
 	raven_prelude_resource_lock[], raven_prelude_resource_lock_end[], raven_prelude_next_hook[], raven_prelude_next_hook_end[],
 	raven_prelude_silent_trace[], raven_prelude_silent_trace_end[], raven_prelude_theme_state[], raven_prelude_theme_state_end[],
 	raven_prelude_theme_flags[], raven_prelude_theme_flags_end[], raven_prelude_string_compare[], raven_prelude_string_compare_end[],
+	raven_prelude_string_compare_named[], raven_prelude_string_compare_named_end[],
 	raven_prelude_string_lstrlen_w[], raven_prelude_string_lstrlen_w_end[], raven_prelude_string_lstrlen_a[],
 	raven_prelude_string_lstrlen_a_end[], raven_prelude_string_lstrcpyn_w[], raven_prelude_string_lstrcpyn_w_end[],
 	raven_prelude_string_lstrcpyn_a[], raven_prelude_string_lstrcpyn_a_end[], raven_prelude_string_lstrcmp_w[],
@@ -87,9 +96,16 @@ extern "C" const uint8_t raven_prelude_semaphore_release[], raven_prelude_semaph
 	raven_prelude_semaphore_release_opened[], raven_prelude_semaphore_release_saved[], raven_prelude_semaphore_release_called[],
 	raven_prelude_semaphore_release_returned[], raven_prelude_semaphore_release_closed[], raven_prelude_semaphore_release_left[],
 	raven_prelude_semaphore_release_end[];
+extern "C" const uint8_t raven_prelude_event_query[], raven_prelude_event_query_restart[], raven_prelude_event_query_opened[],
+	raven_prelude_event_query_saved[], raven_prelude_event_query_called[], raven_prelude_event_query_returned[],
+	raven_prelude_event_query_closed[], raven_prelude_event_query_left[], raven_prelude_event_query_end[];
 extern "C" const uint8_t raven_prelude_wait_single[], raven_prelude_wait_single_restart[], raven_prelude_wait_single_opened[],
 	raven_prelude_wait_single_saved[], raven_prelude_wait_single_called[], raven_prelude_wait_single_returned[],
 	raven_prelude_wait_single_closed[], raven_prelude_wait_single_left[], raven_prelude_wait_single_end[];
+extern "C" const uint8_t raven_prelude_wait_several[], raven_prelude_wait_several_restart[], raven_prelude_wait_several_opened[],
+	raven_prelude_wait_several_noted[], raven_prelude_wait_several_saved[], raven_prelude_wait_several_called[],
+	raven_prelude_wait_several_returned[], raven_prelude_wait_several_letting[], raven_prelude_wait_several_closed[],
+	raven_prelude_wait_several_left[], raven_prelude_wait_several_giving[], raven_prelude_wait_several_gave[], raven_prelude_wait_several_end[];
 
 namespace raven {
 

@@ -10,7 +10,7 @@
 #include "section.h"
 #include "ansi_api.h"
 #include "module_api.h"
-#include "loader.h"
+#include "loader_lists.h"
 #include "tls.h"
 #include "exceptions.h"
 #include "resources.h"
@@ -20,6 +20,8 @@
 #include "api.h"
 #include "apiset.h"
 #include "text.h"
+#include "text_sorting.h"
+#include "locales.h"
 #include "kernel_context.h"
 #include "clock_calibration.h"
 #include "event.h"
@@ -36,10 +38,13 @@
 #include "desktop/api.h"
 #include "desktop/printer.h"
 #include "desktop/windows.h"
+#include "elevation.h"
 #include "cpu/served_queue.h"
 #include "cpu/preludes.h"
 #include "cpu/served_stub.h"
+#include "cpu/spin.h"
 #include "cpu/call_cycles.h"
+#include "pe/in_parallel.h"
 #ifdef RAVEN_OPENGL
 #include "graphics/opengl_bridge.h"
 #endif
@@ -104,6 +109,15 @@ namespace {
 
 bool ends_with_process = false;
 std::atomic<bool> releasing{true};
+
+// Thousands of calls by address. A process that ends leaves them to the kernel with its memory, rather than walk them.
+struct CallNames : std::map<uint64_t, std::string> {
+	~CallNames()
+	{
+		if (ends_with_process)
+			static_cast<void>(new std::map<uint64_t, std::string>(std::move(static_cast<std::map<uint64_t, std::string> &>(*this))));
+	}
+};
 
 // Hot kernel32 services that run as guest machine code on the thread block; the slow path traps at offset 0x30.
 struct FastStub {
@@ -266,32 +280,62 @@ static bool desktop_beside_api(std::string_view name)
 // handler reads or writes it reaches directly, as any call beside the turn (see ApiCall::alone).
 static bool gdi_beside_api(std::string_view name)
 {
-	static constexpr std::array<std::string_view, 24> names{"PatBlt", "BitBlt", "StretchBlt", "FillRect", "FrameRect", "GetPixel", "Rectangle",
+	static constexpr std::array<std::string_view, 33> names{"MoveToEx", "GetCurrentPositionEx", "TextOutW", "ExtTextOutW", "TextOutA",
+		"ExtTextOutA", "GetTextMetricsW", "GetTextExtentPoint32W", "GetTextExtentExPointW", "PatBlt", "BitBlt", "StretchBlt", "FillRect", "FrameRect", "GetPixel", "Rectangle",
 		"Ellipse", "RoundRect", "Polygon", "Polyline", "PolylineTo", "PolyPolyline", "LineTo", "FillRgn", "FrameRgn", "GradientFill", "GdiAlphaBlend",
 		"AlphaBlend", "StretchDIBits", "SetDIBits", "GetDIBits", "SaveDC", "RestoreDC"};
 	return std::find(names.begin(), names.end(), name) != names.end();
 }
+
+// What the shared desktop lock needs to know of a call by its name (see drawing_objects and window_call), found once for a call beside
+// the turn.
+struct DesktopCall {
+	enum class Window { none, own, takes, releases, longs };
+	// The memory contexts it draws on or reads, and whether its second argument is a bitmap.
+	size_t contexts = 0;
+	bool by_bitmap = false;
+	Window window = Window::none;
+};
+
+static DesktopCall desktop_call_of(std::string_view name)
+{
+	static constexpr std::array<std::string_view, 14> one{"PatBlt", "FillRect", "FrameRect", "GetPixel", "Rectangle", "Ellipse", "RoundRect",
+		"Polygon", "Polyline", "PolyPolyline", "FillRgn", "FrameRgn", "GradientFill", "StretchDIBits"};
+	static constexpr std::array<std::string_view, 4> two{"BitBlt", "StretchBlt", "GdiAlphaBlend", "AlphaBlend"};
+	static constexpr std::array<std::string_view, 2> bitmaps{"SetDIBits", "GetDIBits"};
+	static constexpr std::array<std::string_view, 4> longs{"SetWindowLongPtrW", "SetWindowLongPtrA", "SetWindowLongW", "SetWindowLongA"};
+	static constexpr std::array<std::string_view, 6> own{"SetPropW", "SetPropA", "RemovePropW", "RemovePropA", "InvalidateRect", "ValidateRect"};
+	const auto listed = [name](const auto &names) { return std::find(names.begin(), names.end(), name) != names.end(); };
+	DesktopCall call;
+	call.by_bitmap = listed(bitmaps);
+	call.contexts = listed(one) || call.by_bitmap ? 1 : listed(two) ? 2 : 0;
+	call.window = listed(own) ? DesktopCall::Window::own : name == "GetDC" || name == "GetWindowDC" ? DesktopCall::Window::takes :
+		name == "ReleaseDC" ? DesktopCall::Window::releases : listed(longs) ? DesktopCall::Window::longs : DesktopCall::Window::none;
+	return call;
+}
+
+// The handles whose stripes a call takes (see DesktopStripes).
+struct StripeHandles {
+	std::array<uint64_t, DesktopStripes::most> handles{};
+	size_t count = 0;
+
+	void add(uint64_t handle) { handles.at(count++) = handle; }
+	std::span<const uint64_t> list() const { return std::span(handles).first(count); }
+};
 
 // The objects a drawing call beside the turn works on when it may run under the shared desktop lock (see DesktopLock): the memory
 // contexts it names and the bitmaps selected into them, and the bitmap GetDIBits and SetDIBits name. None when it may not: a call that
 // moves the current position or saves and restores a context's state changes what other calls read, and a window's context, a foreign
 // one or the screen's reaches the window's surface and its damage, which the desktop keeps whole. An unknown handle goes the usual way
 // as well, which answers it.
-static std::optional<std::vector<uint64_t>> drawing_objects(std::string_view name, std::span<const uint64_t> words, const DesktopObjects &objects,
+static std::optional<StripeHandles> drawing_objects(const DesktopCall &call, std::span<const uint64_t> words, const DesktopObjects &objects,
 	uint64_t screen)
 {
-	static constexpr std::array<std::string_view, 14> one{"PatBlt", "FillRect", "FrameRect", "GetPixel", "Rectangle", "Ellipse", "RoundRect",
-		"Polygon", "Polyline", "PolyPolyline", "FillRgn", "FrameRgn", "GradientFill", "StretchDIBits"};
-	static constexpr std::array<std::string_view, 4> two{"BitBlt", "StretchBlt", "GdiAlphaBlend", "AlphaBlend"};
-	static constexpr std::array<std::string_view, 2> bitmaps{"SetDIBits", "GetDIBits"};
-	const auto listed = [name](const auto &names) { return std::find(names.begin(), names.end(), name) != names.end(); };
-	const bool by_bitmap = listed(bitmaps);
-	const size_t contexts = listed(one) || by_bitmap ? 1 : listed(two) ? 2 : 0;
-	if (!contexts || words.size() < (contexts == 2 ? 6 : by_bitmap ? 2 : 1))
+	if (!call.contexts || words.size() < (call.contexts == 2 ? 6 : call.by_bitmap ? 2 : 1))
 		return std::nullopt;
-	std::vector<uint64_t> handles;
+	StripeHandles handles;
 	for (const size_t index : {size_t(0), size_t(5)}) {
-		if (index && contexts < 2)
+		if (index && call.contexts < 2)
 			break;
 		// A transfer without a source names none.
 		if (index && !words[index])
@@ -299,11 +343,11 @@ static std::optional<std::vector<uint64_t>> drawing_objects(std::string_view nam
 		const auto *dc = objects.dc(words[index]);
 		if (!dc || dc->window || dc->foreign || dc->leased || dc->recorder || words[index] == screen)
 			return std::nullopt;
-		handles.push_back(words[index]);
-		handles.push_back(dc->bitmap);
+		handles.add(words[index]);
+		handles.add(dc->bitmap);
 	}
-	if (by_bitmap)
-		handles.push_back(words[1]);
+	if (call.by_bitmap)
+		handles.add(words[1]);
 	return handles;
 }
 
@@ -318,22 +362,44 @@ struct WindowCall {
 	bool takes_context = false;
 };
 
-static std::optional<WindowCall> window_call(std::string_view name, std::span<const uint64_t> words, const DesktopObjects &objects)
+static std::optional<WindowCall> window_call(DesktopCall::Window kind, std::span<const uint64_t> words, const DesktopObjects &objects)
 {
-	static constexpr std::array<std::string_view, 4> longs{"SetWindowLongPtrW", "SetWindowLongPtrA", "SetWindowLongW", "SetWindowLongA"};
-	static constexpr std::array<std::string_view, 6> own{"SetPropW", "SetPropA", "RemovePropW", "RemovePropA", "InvalidateRect", "ValidateRect"};
-	const auto listed = [name](const auto &names) { return std::find(names.begin(), names.end(), name) != names.end(); };
-	if (words.empty() || !words[0] || !objects.window(words[0]))
+	if (kind == DesktopCall::Window::none || words.empty() || !words[0] || !objects.window(words[0]))
 		return std::nullopt;
-	if (listed(own))
+	if (kind == DesktopCall::Window::own)
 		return WindowCall{words[0]};
-	if (name == "GetDC" || name == "GetWindowDC")
+	if (kind == DesktopCall::Window::takes)
 		return WindowCall{words[0], 0, true};
-	if (name == "ReleaseDC" && words.size() >= 2)
+	if (words.size() < 2)
+		return std::nullopt;
+	if (kind == DesktopCall::Window::releases)
 		return WindowCall{words[0], words[1]};
-	if (const int32_t index = words.size() >= 2 ? int32_t(uint32_t(words[1])) : 0; listed(longs) && (index == -21 || index >= 0))
-		return WindowCall{words[0]};
-	return std::nullopt;
+	const int32_t index = int32_t(uint32_t(words[1]));
+	return index == -21 || index >= 0 ? std::optional(WindowCall{words[0]}) : std::nullopt;
+}
+
+// What a stub answered beside the turn stands for, worked out once: the handlers are found when the last one is registered.
+struct BesideCall {
+	enum class Kind { sleep, memory, query, event, graphics, registry };
+	std::string name;
+	Kind kind = Kind::registry;
+	// Found as the calls are registered, or for one registered later (ApiRegistry::later) by its first call.
+	mutable std::atomic<const ApiRegistry::Entry *> entry = nullptr;
+	// A call of the desktop's, one that peeks at the queue, and what it is to the shared lock.
+	bool desktop = false, peeks = false;
+	DesktopCall shape{};
+};
+
+static void describe_beside_call(BesideCall &call, const std::string &name)
+{
+	using Kind = BesideCall::Kind;
+	call.name = name;
+	call.kind = name == "Sleep" || name == "SleepEx" || name == "SwitchToThread" ? Kind::sleep :
+		name == "VirtualAlloc" || name == "VirtualFree" || name == "VirtualProtect" ? Kind::memory : name == "VirtualQuery" ? Kind::query :
+		name == "NtQueryEvent" ? Kind::event : name.starts_with("vk") ? Kind::graphics : Kind::registry;
+	call.desktop = desktop_beside_api(name) || gdi_beside_api(name);
+	call.peeks = name == "PeekMessageW";
+	call.shape = desktop_call_of(name);
 }
 
 static bool beside_api(std::string_view module, std::string_view name)
@@ -353,8 +419,8 @@ static bool beside_api(std::string_view module, std::string_view name)
 	// hand-written one takes it by its name.
 	if (module == "vulkan-1.dll")
 		return !vulkan_inprocess_requested() && (name.starts_with("vkCmd") || vulkan_beside_api(name));
-	static constexpr std::array<std::string_view, 13> files{"ReadFile", "WriteFile", "SetFilePointer", "SetFilePointerEx", "GetFileSize",
-		"GetFileSizeEx", "VirtualQuery", "VirtualAlloc", "VirtualFree", "VirtualProtect", "CreateEventW", "CloseHandle",
+	static constexpr std::array<std::string_view, 16> files{"GetEnvironmentVariableA", "GetEnvironmentVariableW", "ReadFile", "WriteFile",
+		"FindNextFileW", "SetFilePointer", "SetFilePointerEx", "GetFileSize", "GetFileSizeEx", "VirtualQuery", "VirtualAlloc", "VirtualFree", "VirtualProtect", "CreateEventW", "CloseHandle",
 		"GetFileAttributesW"};
 	if ((module == "kernel32.dll" || module == "kernelbase.dll") && std::find(files.begin(), files.end(), name) != files.end())
 		return true;
@@ -432,6 +498,7 @@ static std::vector<uint8_t> served_stub_code(int32_t to_pointer, bool asked = fa
 	std::vector<uint8_t> code(stub.begin(), stub.end());
 	const int32_t displacement = to_pointer - 7;
 	std::memcpy(code.data() + 3, &displacement, 4);
+	spin::fit(code, served_stub::rounds());
 	if (asked)
 		std::copy(served_stub::asked_tail().begin(), served_stub::asked_tail().end(), code.begin() + served_tail);
 	return code;
@@ -603,21 +670,19 @@ static const std::vector<GuestPrelude> &string_preludes()
 	// destination. MultiByteToWideChar and WideCharToMultiByte: code page 0, 1252 or UTF-8, only flags that leave plain ASCII as it is
 	// (MB_PRECOMPOSED and MB_ERR_INVALID_CHARS, none for UTF-8 beyond the second), the length counted when it is -1, every character
 	// below 0x80, and the result written when there is room or its length returned when the buffer is absent or empty; the
-	// used-default flag is cleared when asked for. lstrcmpW: two ASCII strings ordered as the runtime orders them, by their upper case
-	// letters and then, on a tie, with the lower case letter first. CompareStringEx and CompareStringW: the same order for two ASCII
-	// strings, counted or terminated, the case ignored for the flags the runtime ignores it for (the CLR compares names this way by the
-	// thousand while Paint.NET draws). GetThreadLocale: what the thread's block holds.
-	static const std::vector<uint8_t> compare = prelude_code(raven_prelude_string_compare, raven_prelude_string_compare_end);
+	// used-default flag is cleared when asked for. lstrcmpW: two ASCII strings that first differ in a letter or a digit, or in the case of
+	// letters alone, where the user's language orders these as English does. CompareStringEx and CompareStringW: the same for two ASCII
+	// strings, counted or terminated, of an English locale or none, and equal ones of any (the CLR compares names this way by the thousand
+	// while Paint.NET draws). GetThreadLocale: what the thread's block holds.
 	static const std::vector<GuestPrelude> preludes = {
 		{"lstrlenW", prelude_code(raven_prelude_string_lstrlen_w, raven_prelude_string_lstrlen_w_end)},
 		{"lstrlenA", prelude_code(raven_prelude_string_lstrlen_a, raven_prelude_string_lstrlen_a_end)},
 		{"lstrcpynW", prelude_code(raven_prelude_string_lstrcpyn_w, raven_prelude_string_lstrcpyn_w_end)},
 		{"lstrcpynA", prelude_code(raven_prelude_string_lstrcpyn_a, raven_prelude_string_lstrcpyn_a_end)},
-		{"lstrcmpW", prelude_code(raven_prelude_string_lstrcmp_w, raven_prelude_string_lstrcmp_w_end)},
 		{"MultiByteToWideChar", prelude_code(raven_prelude_string_multi_byte_to_wide_char, raven_prelude_string_multi_byte_to_wide_char_end)},
 		{"WideCharToMultiByte", prelude_code(raven_prelude_string_wide_char_to_multi_byte, raven_prelude_string_wide_char_to_multi_byte_end)},
-		{"CompareStringEx", compare},
-		{"CompareStringW", compare},
+		{"CompareStringEx", prelude_code(raven_prelude_string_compare_named, raven_prelude_string_compare_named_end)},
+		{"CompareStringW", prelude_code(raven_prelude_string_compare, raven_prelude_string_compare_end)},
 		{"GetThreadLocale", prelude_code(raven_prelude_string_get_thread_locale, raven_prelude_string_get_thread_locale_end)},
 		// The code pages and the user's and the system's language stay as they are while the process runs, once its manifest is read.
 		{"GetACP", constant_prelude(system_ansi_page())},
@@ -636,6 +701,11 @@ static const GuestPrelude *string_prelude(std::string_view module, std::string_v
 {
 	if (module != "kernel32.dll" && module != "kernelbase.dll")
 		return nullptr;
+	// A language with an order of its own compares its texts in the runtime.
+	static const bool plain_order = sorting_language(user_locale().name).rules == 0xff;
+	static const GuestPrelude compare{"lstrcmpW", prelude_code(raven_prelude_string_lstrcmp_w, raven_prelude_string_lstrcmp_w_end)};
+	if (name == compare.name)
+		return plain_order ? &compare : nullptr;
 	for (const auto &prelude : string_preludes())
 		if (prelude.name == name)
 			return &prelude;
@@ -652,8 +722,8 @@ static const std::vector<uint8_t> &tick_prelude()
 }
 
 // The screen's device context for GetDC(NULL), which programs take to read the display resolution and give back at once: the runtime
-// publishes one context, its capabilities as a table indexed by GetDeviceCaps' index and a state word (0 free, 1 taken by a GetDC the
-// guest answered, 2 changed by a call the runtime served); GetDC takes it free with lock cmpxchg, ReleaseDC frees it unless changed, and
+// publishes one context, its capabilities as a table indexed by GetDeviceCaps' index and a state word (the context, and above it 0 free, 1 taken by a
+// GetDC the guest answered, 2 changed by a call the runtime served); GetDC takes it free with lock cmpxchg, ReleaseDC frees it unless changed, and
 // GetDeviceCaps reads the table. A changed context goes back to the runtime, which releases it and publishes another.
 static constexpr size_t screen_caps = 0x400, screen_dc = 0x600, screen_dc_state = 0x608;
 
@@ -757,7 +827,7 @@ static const std::vector<uint8_t> &nt_decommit_prelude()
 }
 
 // IsChild walks the parents the window table holds, GetFocus reads the focus window the runtime publishes with it, and GetDpiForWindow
-// answers 96 as the runtime does.
+// answers 96 for a window of this process.
 static constexpr size_t focus_published = 0x710, focus_window = 0x718;
 
 static const std::vector<uint8_t> &window_child_prelude()
@@ -827,8 +897,8 @@ static const std::vector<uint8_t> &menu_id_prelude()
 }
 
 // GetMenuState, and GetMenuStringW by command as well as by position: an item looked up by command is searched for in the order the
-// runtime searches, a level's own items first and then each submenu in turn, on the guest's stack; a menu missing from the table or
-// a tree deeper than the stack allows goes to the runtime.
+// runtime searches, a submenu's items where the submenu stands, on the guest's stack; a menu missing from the table, a submenu with the
+// number itself, a tree deeper than the stack allows and an item without text to find go to the runtime.
 static const std::vector<uint8_t> &menu_state_prelude()
 {
 	static const std::vector<uint8_t> code = prelude_code(raven_prelude_menu_state, raven_prelude_menu_state_end);
@@ -870,6 +940,20 @@ static const std::vector<uint8_t> &offset_rect_prelude()
 static const std::vector<uint8_t> &set_rect_prelude()
 {
 	static const std::vector<uint8_t> code = prelude_code(raven_prelude_set_rect, raven_prelude_set_rect_end);
+	return code;
+}
+
+// The performance counter counts units of 100 ns, whatever the processor.
+static const std::vector<uint8_t> &counter_frequency_prelude()
+{
+	static const std::vector<uint8_t> code = prelude_code(raven_prelude_counter_frequency, raven_prelude_counter_frequency_end);
+	return code;
+}
+
+static const std::vector<uint8_t> &next_file_prelude()
+{
+	static_assert(served_stub::listings * 8 == 0xc0, "the offset is written into the prelude's code");
+	static const std::vector<uint8_t> code = prelude_code(raven_prelude_next_file, raven_prelude_next_file_end);
 	return code;
 }
 
@@ -939,12 +1023,12 @@ static const std::vector<uint8_t> &own_thread_send_prelude()
 
 // The preludes that check the count of changes themselves and so run while other threads run, without an answer wrapper.
 // SetEvent and ResetEvent, which the guest makes itself for an event the runtime lets it work (guest_events.h), ReleaseSemaphore for
-// such a semaphore and WaitForSingleObject for either. Their pointer, the guest events table, is the fifth of the module's pointers,
+// such a semaphore and WaitForSingleObject and WaitForMultipleObjects for either. Their pointer, the guest events table, is the fifth of the module's pointers,
 // which stays zero where the guest works no event.
 static bool guest_event_api(std::string_view module, std::string_view name)
 {
 	return (module == "kernel32.dll" || module == "kernelbase.dll") &&
-		(name == "SetEvent" || name == "ResetEvent" || name == "ReleaseSemaphore" || name == "WaitForSingleObject");
+		(name == "SetEvent" || name == "ResetEvent" || name == "ReleaseSemaphore" || name == "WaitForSingleObject" || name == "WaitForMultipleObjects");
 }
 
 static const std::vector<uint8_t> &event_set_prelude()
@@ -971,9 +1055,28 @@ static const std::vector<uint8_t> &wait_single_prelude()
 	return code;
 }
 
+static const std::vector<uint8_t> &wait_several_prelude()
+{
+	static const std::vector<uint8_t> code = prelude_code(raven_prelude_wait_several, raven_prelude_wait_several_end);
+	return code;
+}
+
+// Where NtQueryEvent's prelude is in the page of services, and the runtime's view of the word it reads the guest events table from.
+struct ServiceQuery {
+	uint64_t start = 0;
+	uint8_t *table = nullptr;
+};
+
 // The window of an event or semaphore prelude placed at `start` (see NativeProcess::GuestWindow), from the labels of its code.
 static NativeProcess::GuestWindow event_window(uint64_t start, std::string_view name)
 {
+	if (name == "WaitForMultipleObjects") {
+		const auto at = [](const uint8_t *label) { return uint32_t(label - raven_prelude_wait_several); };
+		return {start, at(raven_prelude_wait_several_opened), at(raven_prelude_wait_several_saved), at(raven_prelude_wait_several_called),
+			at(raven_prelude_wait_several_returned), at(raven_prelude_wait_several_closed), at(raven_prelude_wait_several_left),
+			at(raven_prelude_wait_several_restart), at(raven_prelude_wait_several_noted), at(raven_prelude_wait_several_letting),
+			at(raven_prelude_wait_several_giving), at(raven_prelude_wait_several_gave)};
+	}
 	if (name == "WaitForSingleObject") {
 		const auto at = [](const uint8_t *label) { return uint32_t(label - raven_prelude_wait_single); };
 		return {start, at(raven_prelude_wait_single_opened), at(raven_prelude_wait_single_saved), at(raven_prelude_wait_single_called),
@@ -985,6 +1088,12 @@ static NativeProcess::GuestWindow event_window(uint64_t start, std::string_view 
 		return {start, at(raven_prelude_semaphore_release_opened), at(raven_prelude_semaphore_release_saved),
 			at(raven_prelude_semaphore_release_called), at(raven_prelude_semaphore_release_returned), at(raven_prelude_semaphore_release_closed),
 			at(raven_prelude_semaphore_release_left), at(raven_prelude_semaphore_release_restart)};
+	}
+	if (name == "NtQueryEvent") {
+		const auto at = [](const uint8_t *label) { return uint32_t(label - raven_prelude_event_query); };
+		return {start, at(raven_prelude_event_query_opened), at(raven_prelude_event_query_saved), at(raven_prelude_event_query_called),
+			at(raven_prelude_event_query_returned), at(raven_prelude_event_query_closed), at(raven_prelude_event_query_left),
+			at(raven_prelude_event_query_restart)};
 	}
 	const bool set = name == "SetEvent";
 	const auto at = [base = set ? raven_prelude_event_set : raven_prelude_event_reset](const uint8_t *label) { return uint32_t(label - base); };
@@ -1208,10 +1317,9 @@ static const std::vector<uint8_t> &monitor_prelude()
 	return code;
 }
 
-// Every window reports DPI_AWARENESS_CONTEXT_SYSTEM_AWARE (-2), as the served form answers.
+// The scaling context a window was made with, which its record holds.
 static const std::vector<uint8_t> &window_dpi_context_prelude()
 {
-	// lea r11,[rip+block]; mov rax,-2; ret; jmp trap
 	static const std::vector<uint8_t> code = prelude_code(raven_prelude_window_dpi_context, raven_prelude_window_dpi_context_end);
 	return code;
 }
@@ -1231,10 +1339,10 @@ static const std::vector<uint8_t> &window_iconic_prelude()
 	return code;
 }
 
-// The DPI awareness context the threads set and read, kept in the served block at 0x760 (zero until the first change, which reads as
-// DPI_AWARENESS_CONTEXT_UNAWARE, -1): SetThreadDpiAwarenessContext swaps in a valid context (-5 to -1) and returns the one before, as the
-// served form does; anything else goes to the runtime.
-static constexpr size_t dpi_context_at = 0x760;
+// The scaling context of a thread, in its block at 0x940 and zero when it has none of its own; the process's is in the served block at 0x760
+// (see NativeWindows::publish_process_context). SetThreadDpiAwarenessContext swaps in one of the known contexts and returns the one before,
+// marked when it was the process's; anything else goes to the runtime.
+static constexpr size_t dpi_context_at = NativeWindows::process_context_at;
 
 static const std::vector<uint8_t> &dpi_set_prelude()
 {
@@ -1468,6 +1576,29 @@ static const std::vector<uint8_t> &silent_trace_prelude()
 	return code;
 }
 
+// The drawing calls that leave a record for the thread's host thread and go on (see DrawingQueue). They read a pointer of their own,
+// which the runtime gives only while host threads draw.
+static bool drawn_api(std::string_view module, std::string_view name)
+{
+	if (module == "user32.dll")
+		return name == "FillRect";
+	return module == "gdi32.dll" && (name == "MoveToEx" || name == "LineTo" || name == "BitBlt" || name == "PatBlt" || name == "TextOutW" || name == "ExtTextOutW");
+}
+
+template<const uint8_t *begin, const uint8_t *rounds, const uint8_t *end>
+static const std::vector<uint8_t> &drawn_prelude()
+{
+	static_assert(DrawingQueue::head * 8 == 0x1000 && DrawingQueue::enabled * 8 == 0x1008 && DrawingQueue::limit * 8 == 0x1010 &&
+		DrawingQueue::tail * 8 == 0x1040 && DrawingQueue::records * 8 == 0x1100 && DrawingQueue::words == 32 && DrawingQueue::capacity == 32 &&
+		DrawingQueue::most_characters == 108 && DrawingQueue::text == 5 && DrawingQueue::fill == 6 && served_stub::ring * 8 == 168, "the drawn preludes' offsets are written into their code");
+	static const std::vector<uint8_t> code = [] {
+		auto made = prelude_code(begin, end);
+		spin::fit(made, size_t(rounds - begin));
+		return made;
+	}();
+	return code;
+}
+
 static const std::vector<uint8_t> *block_prelude(std::string_view module, std::string_view name)
 {
 	if (module == "ravenhost.dll" && name == "RavenTrace") {
@@ -1538,6 +1669,7 @@ static const std::vector<uint8_t> *block_prelude(std::string_view module, std::s
 		add({"kernel32.dll", "kernelbase.dll"}, {"ResetEvent"}, event_reset_prelude);
 		add({"kernel32.dll", "kernelbase.dll"}, {"ReleaseSemaphore"}, semaphore_release_prelude);
 		add({"kernel32.dll", "kernelbase.dll"}, {"WaitForSingleObject"}, wait_single_prelude);
+		add({"kernel32.dll", "kernelbase.dll"}, {"WaitForMultipleObjects"}, wait_several_prelude);
 		add({"shlwapi.dll", "kernelbase.dll"}, {"PathFindFileNameW"}, file_name_prelude);
 		add({"user32.dll"}, {"TranslateMessage"}, translate_message_prelude);
 		add({"user32.dll"}, {"CallMsgFilterW"}, message_filter_prelude);
@@ -1551,6 +1683,8 @@ static const std::vector<uint8_t> *block_prelude(std::string_view module, std::s
 			add({"user32.dll"}, {"SendMessageW"}, own_thread_send_prelude);
 		add({"user32.dll"}, {"OffsetRect"}, offset_rect_prelude);
 		add({"user32.dll"}, {"SetRect"}, set_rect_prelude);
+		add({"kernel32.dll", "kernelbase.dll"}, {"QueryPerformanceFrequency"}, counter_frequency_prelude);
+		add({"kernel32.dll", "kernelbase.dll"}, {"FindNextFileW"}, next_file_prelude);
 		add({"user32.dll"}, {"IntersectRect"}, intersect_rect_prelude);
 		add({"gdi32.dll"}, {"SetTextColor"}, dc_text_color_prelude);
 		add({"gdi32.dll"}, {"SetBkColor"}, dc_background_color_prelude);
@@ -1562,6 +1696,13 @@ static const std::vector<uint8_t> *block_prelude(std::string_view module, std::s
 		add({"gdi32.dll"}, {"GetTextAlign"}, dc_get_text_align_prelude);
 		add({"gdi32.dll"}, {"LPtoDP"}, dc_to_device_prelude);
 		add({"gdi32.dll"}, {"DPtoLP"}, dc_to_logical_prelude);
+		add({"gdi32.dll"}, {"MoveToEx"}, drawn_prelude<raven_prelude_drawn_move, raven_prelude_drawn_move_rounds, raven_prelude_drawn_move_end>);
+		add({"gdi32.dll"}, {"LineTo"}, drawn_prelude<raven_prelude_drawn_line, raven_prelude_drawn_line_rounds, raven_prelude_drawn_line_end>);
+		add({"gdi32.dll"}, {"BitBlt"}, drawn_prelude<raven_prelude_drawn_copy, raven_prelude_drawn_copy_rounds, raven_prelude_drawn_copy_end>);
+		add({"gdi32.dll"}, {"PatBlt"}, drawn_prelude<raven_prelude_drawn_paint, raven_prelude_drawn_paint_rounds, raven_prelude_drawn_paint_end>);
+		add({"user32.dll"}, {"FillRect"}, drawn_prelude<raven_prelude_drawn_fill, raven_prelude_drawn_fill_rounds, raven_prelude_drawn_fill_end>);
+		add({"gdi32.dll"}, {"TextOutW"}, drawn_prelude<raven_prelude_drawn_text, raven_prelude_drawn_text_rounds, raven_prelude_drawn_text_end>);
+		add({"gdi32.dll"}, {"ExtTextOutW"}, drawn_prelude<raven_prelude_drawn_text_extended, raven_prelude_drawn_text_extended_rounds, raven_prelude_drawn_text_extended_end>);
 		add({"user32.dll"}, {"DestroyIcon"}, destroy_icon_prelude);
 		add({"gdi32.dll"}, {"DeleteDC"}, delete_dc_prelude);
 		add({"gdi32.dll"}, {"DeleteObject"}, delete_object_prelude);
@@ -1759,18 +1900,33 @@ static uint32_t nt_service_number(std::string_view module, std::string_view name
 // Maps the page before any guest code runs. An entry leads to the stub given for its number, and without one makes the system call;
 // the flag is set only where some entry has a stub. With RAVEN_CYCLES the flag is set and the system calls go through the timed routine
 // after the entries, which stamps them (see raven_service_timed): it gives the address after that routine's system call, or 0.
-static uint64_t map_service_page(NativeProcess &process, const std::map<uint32_t, uint64_t> &stubs)
+// NtQueryEvent's entry leads to its prelude, after the entries too, and that to the stub; `view` keeps the runtime's view of the page.
+static uint64_t map_service_page(NativeProcess &process, const std::map<uint32_t, uint64_t> &stubs, std::shared_ptr<uint8_t> &view,
+	ServiceQuery &query)
 {
 	const size_t entries = (1 + nt_services().size()) * service_entry_size;
 	const bool timed = CallCycles::instance().enabled();
 	const size_t timed_size = size_t(raven_service_timed_end - raven_service_timed), landing_at = entries + timed_size;
 	const size_t used = timed ? landing_at + size_t(raven_service_landing_end - raven_service_landing) : entries;
-	std::vector<uint8_t> page((used + 4095) & ~size_t(4095), 0xcc);
+	const uint32_t queried = nt_service_number("ntdll.dll", "NtQueryEvent");
+	const bool queries = stubs.contains(queried);
+	const size_t query_size = size_t(raven_prelude_event_query_end - raven_prelude_event_query), table_at = (used + 63) & ~size_t(63);
+	const size_t query_at = table_at + 64;
+	std::vector<uint8_t> page(((queries ? query_at + query_size : used) + 4095) & ~size_t(4095), 0xcc);
+	if (queries) {
+		std::memset(&page[table_at], 0, 8);
+		std::copy(raven_prelude_event_query, raven_prelude_event_query_end, page.begin() + ptrdiff_t(query_at));
+		const int32_t displacement = int32_t(table_at) - int32_t(query_at) - 7;
+		std::memcpy(&page[query_at + 3], &displacement, 4);
+		std::memcpy(&page[query_at + query_size - 8], &stubs.at(queried), 8);
+		query.start = service_page + query_at;
+	}
 	page[0] = timed || !stubs.empty();
 	for (size_t at = service_entry_size; at < entries; at += service_entry_size) {
 		if (const auto stub = stubs.find(uint32_t(service_page + at)); stub != stubs.end()) {
 			const auto jump = std::copy(raven_service_stubbed, raven_service_stubbed_end, page.begin() + ptrdiff_t(at));
-			std::memcpy(&*jump, &stub->second, 8);
+			const uint64_t target = queries && service_page + at == queried ? query.start : stub->second;
+			std::memcpy(&*jump, &target, 8);
 		} else if (timed) {
 			page[at] = 0xe9;
 			const int32_t displacement = int32_t(entries) - int32_t(at + 5);
@@ -1792,6 +1948,10 @@ static uint64_t map_service_page(NativeProcess &process, const std::map<uint32_t
 	}
 	try {
 		process.map_shared(descriptor, page.size(), 0, service_page);
+		if (void *const mapped = mmap(nullptr, page.size(), PROT_READ | PROT_WRITE, MAP_SHARED, descriptor, 0); mapped != MAP_FAILED) {
+			view.reset(static_cast<uint8_t *>(mapped), [size = page.size()](uint8_t *place) { munmap(place, size); });
+			query.table = queries ? view.get() + table_at : nullptr;
+		}
 	} catch (...) {
 		close(descriptor);
 		throw;
@@ -1835,10 +1995,54 @@ size_t fast_stub_trap_offset(std::string_view module, std::string_view name)
 
 std::vector<uint8_t> moved_provider(std::vector<uint8_t> bytes, uint64_t base)
 {
-	if (bytes.size() < 0xb8 || bytes[0x98] != 0x0b || bytes[0x99] != 0x02)
-		throw std::runtime_error("only a 64-bit provider can be moved");
-	std::memcpy(bytes.data() + 0xb0, &base, 8);
+	if (bytes.size() >= 0xb8 && bytes[0x98] == 0x0b && bytes[0x99] == 0x02) {
+		std::memcpy(bytes.data() + 0xb0, &base, 8);
+		return bytes;
+	}
+	uint32_t made = 0, directory = 0;
+	if (bytes.size() < 0x200 || bytes[0x98] != 0x0b || bytes[0x99] != 0x01 || base > UINT32_MAX - 0x100000)
+		throw std::runtime_error("a provider cannot be moved there");
+	std::memcpy(&made, bytes.data() + 0xb4, 4);
+	std::memcpy(&directory, bytes.data() + 0xf8, 4);
+	const auto delta = uint32_t(base) - made;
+	std::memcpy(bytes.data() + 0xb4, &base, 4);
+	// The exports, 16 bytes each, come before the export directory; a served one starts with its own address (see runtime_provider).
+	for (size_t code = 0x200; code + 16 <= bytes.size() && code < directory - 0x1000 + 0x200; code += 16)
+		if (bytes[code] == 0xb8 && bytes[code + 5] == 0xe8) {
+			uint32_t address = 0;
+			std::memcpy(&address, bytes.data() + code + 1, 4);
+			address += delta;
+			std::memcpy(bytes.data() + code + 1, &address, 4);
+		}
 	return bytes;
+}
+
+std::optional<uint32_t> served_words32(std::string_view module, std::string_view name)
+{
+	static const std::map<std::string_view, std::map<std::string_view, uint32_t>> served{
+		{"kernel32.dll", {{"CompareStringW", 6}, {"EnterCriticalSection", 1}, {"GetCurrentProcessId", 0}, {"GetCurrentThreadId", 0}, {"GetLastError", 0},
+			{"GetStringTypeW", 4}, {"GetTickCount", 0}, {"LCMapStringW", 6}, {"LeaveCriticalSection", 1}, {"MulDiv", 3}, {"MultiByteToWideChar", 6},
+			{"QueryPerformanceCounter", 1}, {"SetLastError", 1}, {"TlsGetValue", 1}, {"TlsSetValue", 2}, {"TryEnterCriticalSection", 1},
+			{"WideCharToMultiByte", 8}, {"lstrcmpA", 2}, {"lstrcmpW", 2}, {"lstrcmpiA", 2}, {"lstrcmpiW", 2}, {"lstrlenA", 1}, {"lstrlenW", 1}}},
+		{"user32.dll", {{"ClientToScreen", 2}, {"GetClientRect", 2}, {"GetParent", 1}, {"GetSysColor", 1}, {"GetSystemMetrics", 1},
+			{"GetWindowLongA", 2}, {"GetWindowLongW", 2}, {"GetWindowRect", 2}, {"IsWindow", 1}, {"IsWindowVisible", 1}, {"ScreenToClient", 2}}},
+		{"gdi32.dll", {{"GetDeviceCaps", 2}, {"GetTextExtentPoint32W", 4}, {"GetTextMetricsW", 2}, {"SelectObject", 2}, {"SetBkColor", 2},
+			{"SetBkMode", 2}, {"SetTextColor", 2}}}};
+	// kernelbase's are what the guest's own kernel32 functions end in (see raven-rtl/x86_kernel.c).
+	const auto library = served.find(module == "kernelbase.dll" ? "kernel32.dll" : module);
+	if (library == served.end())
+		return std::nullopt;
+	const auto found = library->second.find(name);
+	return found == library->second.end() ? std::nullopt : std::optional(found->second);
+}
+
+uint64_t api_trap_address32(const PEModule &provider, uint32_t address)
+{
+	const auto image = provider.loaded.data();
+	const uint64_t at = provider.loaded.base() + address;
+	const bool stub = size_t(address) + served_stub::size32 <= image.size() && image[address] == 0xb8 && image[address + 5] == 0xe8 &&
+		image[address + served_stub::trap32] == 0xcc;
+	return stub ? at + served_stub::trap32 : at;
 }
 
 std::vector<uint8_t> runtime_provider(std::string_view name, uint64_t base,
@@ -1952,7 +2156,10 @@ std::vector<uint8_t> runtime_provider(std::string_view name, uint64_t base,
 	const size_t queued_start = blocks_start + block_size;
 	const size_t queued_end = queued_start + queued_count * queued_prelude_size;
 	const size_t services_start = service_count ? (queued_end + 63) & ~size_t(63) : queued_end;
-	const size_t end = services_start + service_count * service_room;
+	// The code the served exports of a 32-bit provider share.
+	const bool served32 = x86 && std::any_of(exports.begin(), exports.end(), [&](const auto symbol) { return served_words32(name, symbol).has_value(); });
+	const size_t served32_start = services_start + service_count * service_room;
+	const size_t end = served32_start + (served32 ? served_stub::calls32().size() : 0);
 	std::vector<uint8_t> bytes((end + 511) & ~size_t(511));
 	const auto rva = [](size_t offset) { return 0x1000 + offset - 0x200; };
 	const auto put = [&](size_t offset, uint64_t value, size_t width = 4) {
@@ -2003,6 +2210,10 @@ std::vector<uint8_t> runtime_provider(std::string_view name, uint64_t base,
 	put(directory + 32, rva(name_table));
 	put(directory + 36, rva(ordinals));
 	text(module_name, name);
+	if (served32) {
+		std::copy(served_stub::calls32().begin(), served_stub::calls32().end(), bytes.begin() + ptrdiff_t(served32_start));
+		spin::fit(bytes, served32_start + served_stub::calls32_rounds());
+	}
 	size_t cursor = module_name + name.size() + 1;
 	size_t fast_next = 0, served_next = 0, clock_next = 0, commit_next = 0, strings_next = strings_start, blocks_next = blocks_start;
 	size_t queued_next = queued_start, services_next = services_start;
@@ -2011,6 +2222,16 @@ std::vector<uint8_t> runtime_provider(std::string_view name, uint64_t base,
 		const uint32_t service = x86 ? 0 : nt_service_number(name, exports[index]);
 		bytes[code] = 0xcc;
 		bytes[code + 1] = 0xc3;
+		if (const auto words = x86 ? served_words32(name, exports[index]) : std::nullopt) {
+			// mov eax, the export's address; call the shared code; ret with the cleanup; int3.
+			bytes[code] = 0xb8;
+			put(code + 1, base + rva(code));
+			bytes[code + 5] = 0xe8;
+			put(code + 6, served32_start - (code + 10));
+			bytes[code + 10] = 0xc2;
+			put(code + 11, *words * 4, 2);
+			bytes[code + served_stub::trap32] = 0xcc;
+		}
 		// Hooking libraries copy an x64 entry preamble into a trampoline; keep the breakpoint beyond their 14-byte jump space.
 		if (!x86 && (fast_paths || name == "user32.dll")) {
 			std::fill_n(bytes.begin() + ptrdiff_t(code), 14, 0x90);
@@ -2057,7 +2278,8 @@ std::vector<uint8_t> runtime_provider(std::string_view name, uint64_t base,
 			const size_t answer = code, wrapper = blocks_next;
 			if (wrapped)
 				blocks_next += answer_wrapper_slot;
-			const int32_t displacement = int32_t(served_start + (wrapped ? 24 : guest_event_api(name, exports[index]) ? 32 : 0)) - int32_t(code) - 7;
+			const int32_t displacement = int32_t(served_start + (wrapped ? 24 : guest_event_api(name, exports[index]) ? 32 :
+				drawn_api(name, exports[index]) ? 40 : 0)) - int32_t(code) - 7;
 			std::memcpy(bytes_of.data() + 3, &displacement, 4);
 			const int32_t relative = int32_t(wrapped ? wrapper + served_stub::answer_gives_up() : trap) - int32_t(code + bytes_of.size());
 			std::memcpy(bytes_of.data() + bytes_of.size() - 4, &relative, 4);
@@ -2162,7 +2384,9 @@ static uint64_t preferred_base(std::string_view name)
 	return 0x6fff03000000ULL;
 }
 
-static uint64_t provider_base(const ModuleSet &modules, uint32_t size, std::string_view name = {})
+// Taken holds the addresses given to providers that are not in the set yet, each from its start to its end.
+static uint64_t provider_base(const ModuleSet &modules, uint32_t size, std::string_view name = {},
+	TakenRanges taken = {})
 {
 	uint64_t base = preferred_base(name);
 	for (;;) {
@@ -2176,11 +2400,46 @@ static uint64_t provider_base(const ModuleSet &modules, uint32_t size, std::stri
 				break;
 			}
 		}
+		for (const auto &[start, end] : taken)
+			if (base < end && start < base + size) {
+				base = (end + 65535) & ~uint64_t(65535);
+				overlap = true;
+			}
 		if (base >= 0x800000000000ULL - size)
 			throw std::runtime_error("no address available for native API provider");
 		if (!overlap)
 			return base;
 	}
+}
+
+void make_providers(ModuleSet &modules, std::vector<ProviderMaking> makings,
+	const std::function<uint64_t(uint32_t size, std::string_view preferred, TakenRanges taken)> &place)
+{
+	std::vector<std::vector<uint8_t>> codes(makings.size());
+	in_parallel(makings.size(), [&](size_t index) {
+		if (!makings[index].present)
+			codes[index] = makings[index].code();
+	});
+	std::vector<uint64_t> bases(makings.size());
+	std::vector<std::pair<uint64_t, uint64_t>> taken;
+	for (size_t index = 0; index < makings.size(); ++index)
+		if (!makings[index].present) {
+			const uint32_t size = PEImage(codes[index]).image_size;
+			bases[index] = place(size, makings[index].preferred, taken);
+			taken.emplace_back(bases[index], bases[index] + size);
+		}
+	std::vector<std::unique_ptr<PEModule>> made(makings.size());
+	in_parallel(makings.size(), [&](size_t index) {
+		auto &making = makings[index];
+		if (!making.present) {
+			made[index] = std::make_unique<PEModule>(making.key, moved_provider(std::move(codes[index]), bases[index]), bases[index]);
+			made[index]->runtime_api = true;
+		}
+		making.finish(making.present ? *making.present : *made[index]);
+	});
+	for (auto &module : made)
+		if (module)
+			modules.add(std::move(module));
 }
 
 void end_with_process()
@@ -2191,6 +2450,39 @@ void end_with_process()
 bool releasing_memory()
 {
 	return releasing.load(std::memory_order_relaxed);
+}
+
+ImageTraps::ImageTraps(std::span<LoadedImage *const> images)
+{
+	for (const auto *image : images)
+		spans.emplace(image->base(), image->data());
+}
+
+NativeProcess::ApiTrap ImageTraps::at(uint64_t address) const
+{
+	const auto found = spans.upper_bound(address);
+	const auto *bytes = found == spans.begin() ? nullptr : &std::prev(found)->second;
+	const auto offset = bytes ? address - std::prev(found)->first : 0;
+	if (!bytes || offset >= bytes->size() || (*bytes)[offset] != 0xcc) {
+		char text[96];
+		std::snprintf(text, sizeof text, "native API trap must be an executable INT3: %llx", static_cast<unsigned long long>(address));
+		throw std::runtime_error(text);
+	}
+	return {0, offset + 1 < bytes->size() && (*bytes)[offset + 1] == 0xc3};
+}
+
+std::future<RegistryPlace> open_registry(const NativePrefix &prefix, const std::string &bootstrap)
+{
+	return beside([prefix, runtime = std::filesystem::path(bootstrap).parent_path()] {
+		prefix.place_runtime_components(runtime);
+		return RegistryPlace(new NativeRegistry(prefix.registry_file()), [](NativeRegistry *place) { if (releasing_memory()) delete place; });
+	});
+}
+
+ProcessEnding::~ProcessEnding()
+{
+	if (ends_with_process)
+		releasing.store(false, std::memory_order_relaxed);
 }
 
 // The guest's number of a descriptor of the runtime's, which it gives up, or -1.
@@ -2207,27 +2499,16 @@ static int32_t guest_descriptor(NativeProcess &process, int descriptor)
 // objects, a host thread for each guest thread and more than one processor (on one, the thread a set wakes runs before the setter goes
 // on, which the runtime arranges: see NativeThreads::hand_over_to). The table's address goes where the event preludes read it, among
 // `places`, which are cleared when the process ends. RAVEN_GUEST_EVENTS=0 leaves every set to the runtime.
-static void start_guest_events(NativeProcess &process, ModuleSet &modules, std::vector<uint8_t *> &places)
+static void start_guest_events(NativeProcess &process, std::vector<NativeProcess::GuestWindow> windows, std::vector<uint8_t *> pointers,
+	std::vector<uint8_t *> &places, const ServiceQuery &query)
 {
 	const char *const wanted = std::getenv("RAVEN_GUEST_EVENTS");
 	if ((wanted && std::string_view(wanted) == "0") || !process.parallel() || !process.kernel_gate() || !raven_waits_kernel(kernel_waits()) ||
 		NativeThreads::one_processor())
 		return;
-	std::vector<NativeProcess::GuestWindow> windows;
-	std::vector<uint8_t *> pointers;
-	for (const auto &[module_key, module] : modules.all()) {
-		if (!module->runtime_api)
-			continue;
-		const std::string_view module_name = module_key.starts_with("system32-") ? std::string_view(module_key).substr(9) : std::string_view(module_key);
-		for (const auto &symbol : module->exports)
-			if (symbol.address && !symbol.names.empty() && symbol.forwarder.empty() && guest_event_api(module_name, symbol.names.at(0)) &&
-				placed_block_prelude(module->loaded.data(), module_name, symbol.names.at(0), symbol.address)) {
-				auto image = module->loaded.data();
-				int32_t displacement = 0;
-				std::memcpy(&displacement, image.data() + symbol.address + 3, 4);
-				pointers.push_back(image.data() + symbol.address + 7 + displacement);
-				windows.push_back(event_window(module->loaded.base() + symbol.address, symbol.names.at(0)));
-			}
+	if (query.table) {
+		pointers.push_back(query.table);
+		windows.push_back(event_window(query.start, "NtQueryEvent"));
 	}
 	if (windows.empty())
 		return;
@@ -2249,6 +2530,10 @@ static void start_guest_events(NativeProcess &process, ModuleSet &modules, std::
 		process.drop_descriptor(device);
 	std::memcpy(table + GuestEvents::device, alerted < 0 ? &alerted : &device, 4);
 	std::memcpy(table + GuestEvents::alert, &alerted, 4);
+	// Some 20 microseconds, a little more than two threads that wake each other need for one round: after one such round they find each
+	// other awake, and one that waits for longer is worth sleeping.
+	const uint32_t tries = NativeThreads::one_processor() ? 0 : 60000;
+	std::memcpy(table + GuestEvents::tries, &tries, 4);
 	NativeProcess::set_guest_windows(std::move(windows), gate, [table, guest](uint64_t slot) {
 		if (slot >= guest + GuestEvents::header && slot < guest + GuestEvents::size)
 			std::atomic_ref(*reinterpret_cast<uint32_t *>(table + (slot - guest) + GuestEvents::slot_users)).fetch_sub(1, std::memory_order_acq_rel);
@@ -2262,6 +2547,109 @@ static void start_guest_events(NativeProcess &process, ModuleSet &modules, std::
 	for (auto *const pointer : pointers) {
 		std::memcpy(pointer, &guest, 8);
 		places.push_back(pointer);
+	}
+}
+
+// Has the guest's threads leave the drawing their host threads can do meanwhile (see DrawingQueue), and draws it.
+static void start_drawing(NativeProcess &process, NativeEnvironment &environment, ModuleSet &modules, std::vector<uint8_t *> &places,
+	uint64_t served_guest, NativeWindows &windows, NativeDesktop &desktop, DesktopObjects &objects, ApiRegistry &registry)
+{
+	if (!registry.has("TextOutW"))
+		return;
+	const auto draw_text = [&process, &environment, text = registry.handler("TextOutW")](const uint64_t *record, bool alone) {
+		ApiCall call(process, environment, {});
+		const auto *const characters = reinterpret_cast<const uint8_t *>(record + DrawingQueue::characters);
+		const uint64_t count = std::min<uint64_t>(uint32_t(record[4]), DrawingQueue::most_characters);
+		const uint64_t address = call.lend({characters, characters + count * 2});
+		auto output = call.with({record[1], record[2], record[3], address, count});
+		output.alone = alone;
+		text(output);
+	};
+	const bool started = process.set_drawing([&windows, &desktop, &objects, draw_text](const std::function<const uint64_t *()> &next, bool alone) {
+		std::optional<DesktopScope> whole;
+		std::optional<WindowCallScope> window_scope;
+		unsigned held = 0;
+		const auto let_go = [&] {
+			if (!whole)
+				return;
+			windows.finish_call();
+			window_scope.reset();
+			whole.reset();
+		};
+		// What a run of transfers between the same memory contexts holds, taken once for up to 64 of them.
+		std::optional<DesktopSharedScope> shared;
+		std::optional<DesktopStripes> stripes;
+		uint64_t target = 0, origin = 0;
+		unsigned run = 0;
+		while (const uint64_t *const record = next()) {
+			// As the calls themselves: a transfer between memory contexts leaves the other threads drawing.
+			const bool transfer = record[0] == DrawingQueue::copy || record[0] == DrawingQueue::paint || record[0] == DrawingQueue::fill;
+			const uint64_t source = record[0] == DrawingQueue::copy ? record[6] : 0;
+			if (transfer && stripes && record[1] == target && source == origin && ++run < 64) {
+				desktop.draw_left(record);
+				continue;
+			}
+			stripes.reset();
+			shared.reset();
+			if (!whole && transfer) {
+				shared.emplace();
+				DesktopCall shape;
+				shape.contexts = record[0] == DrawingQueue::copy ? 2 : 1;
+				const uint64_t words[]{record[1], 0, 0, 0, 0, source};
+				if (const auto handles = drawing_objects(shape, words, std::as_const(objects), windows.published_screen_dc())) {
+					stripes.emplace(handles->list());
+					target = record[1];
+					origin = source;
+					run = 0;
+					desktop.draw_left(record);
+					continue;
+				}
+				shared.reset();
+			}
+			if (!whole) {
+				whole.emplace();
+				CallCycles::instance().took_whole();
+				windows.apply_dc_log();
+				window_scope.emplace(windows);
+				held = 0;
+			}
+			windows.screen_dc_use({}, record[1]);
+			if (record[0] == DrawingQueue::text) {
+				try {
+					draw_text(record, alone);
+				} catch (...) {
+					if (!alone)
+						throw;
+					let_go();
+					return false;
+				}
+			} else {
+				desktop.draw_left(record);
+			}
+			// A thread that draws without end lets the others in now and then.
+			if (++held == 64)
+				let_go();
+		}
+		let_go();
+		return true;
+	});
+	if (!started)
+		return;
+	for (const auto &[key, module] : modules.all()) {
+		const std::string_view name = key.starts_with("system32-") ? std::string_view(key).substr(9) : std::string_view(key);
+		if (!module->runtime_api || (name != "gdi32.dll" && name != "user32.dll"))
+			continue;
+		for (const auto &symbol : module->exports) {
+			if (!symbol.address || symbol.names.empty() || !symbol.forwarder.empty() || !drawn_api(name, symbol.names.at(0)) ||
+				!placed_block_prelude(module->loaded.data(), name, symbol.names.at(0), symbol.address))
+				continue;
+			auto image = module->loaded.data();
+			int32_t displacement = 0;
+			std::memcpy(&displacement, image.data() + symbol.address + 3, 4);
+			auto *const place = image.data() + symbol.address + 7 + displacement;
+			std::memcpy(place, &served_guest, 8);
+			places.push_back(place);
+		}
 	}
 }
 
@@ -2296,7 +2684,9 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	native_modules.push_back("vulkan-1.dll");
 #endif
 	load_initial_dependencies(modules,source,native_modules);
-	std::map<uint64_t, std::string> traps;
+	const auto prefix = NativePrefix::from_environment();
+	auto opening = open_registry(prefix, bootstrap);
+	CallNames traps;
 #ifdef RAVEN_OPENGL
 	if (native_opengl) {
 		if (modules.all().contains("opengl32.dll")) throw std::runtime_error("native OpenGL cannot share a supplied opengl32.dll");
@@ -2337,15 +2727,17 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 				if (native_api_name(name)) {
 					nt_names.push_back(rtl_names.emplace_back(name));
 					if (name.starts_with("Nt"))
-						nt_names.push_back(rtl_names.emplace_back("Zw" + name.substr(2)));
+						nt_names.push_back(rtl_names.emplace_back("Zw").append(name.substr(2)));
 				}
 	// Natives that the shared API registry implements.
 	for (const auto name : {"wcslen", "wcsncmp", "_wcsicmp", "iswspace", "strcpy_s", "NtQueryWnfStateData", "NtUpdateWnfStateData", "RtlSubscribeWnfStateChangeNotification",
 		"RtlUnsubscribeWnfStateChangeNotification", "ApiSetQueryApiSetPresence", "NtAllocateLocallyUniqueId", "NtSetInformationThread", "NtOpenThreadToken", "NtOpenThreadTokenEx", "NtOpenThread", "NtOpenProcess", "NtOpenProcessToken", "NtOpenProcessTokenEx", "NtCompareTokens", "NtQueryInformationProcess", "NtReadVirtualMemory", "NtWriteVirtualMemory", "NtQuerySection", "NtFlushInstructionCache", "RtlAddGrowableFunctionTable", "RtlGrowFunctionTable", "RtlDeleteGrowableFunctionTable",
 		"NtWriteFile", "NtQueryDirectoryFile", "ZwQueryDirectoryFile", "RtlNtStatusToDosError", "NtQueryObject", "NtMapViewOfSection", "NtUnmapViewOfSection",
 		"NtPowerInformation", "ZwPowerInformation", "NtQuerySemaphore", "ZwQuerySemaphore", "NtQueryMutant", "ZwQueryMutant", "NtQueryIoCompletion", "ZwQueryIoCompletion",
-		"NtQueryTimer", "ZwQueryTimer", "NtAdjustGroupsToken",
-		"NtCreateIoCompletion", "NtAllocateReserveObject", "NtSetIoCompletionEx", "NtRemoveIoCompletionEx", "NtCreateWaitCompletionPacket",
+		"NtDelayExecution", "NtAlertThread", "NtWaitForMultipleObjects", "NtContinue", "NtAdjustPrivilegesToken", "NtQueryInformationToken",
+		"RtlValidSid", "RtlEqualSid", "RtlCopySid", "RtlFillMemory", "RtlUnwind", "RtlUpcaseUnicodeChar",
+		"NtTestAlert", "NtQueryTimer", "ZwQueryTimer", "NtAdjustGroupsToken", "NtQueryInformationAtom", "ZwQueryInformationAtom",
+		"NtCreateIoCompletion", "NtOpenIoCompletion", "NtAllocateReserveObject", "NtSetIoCompletionEx", "NtRemoveIoCompletionEx", "NtCreateWaitCompletionPacket",
 		"NtAssociateWaitCompletionPacket", "NtCancelWaitCompletionPacket",
 		"AlpcGetHeaderSize", "AlpcGetMessageAttribute", "AlpcInitializeMessageAttribute", "NtAlpcCreatePort",
 		"NtAlpcAcceptConnectPort", "NtAlpcConnectPort", "NtAlpcDisconnectPort", "NtAlpcSendWaitReceivePort", "NtAlpcImpersonateClientOfPort",
@@ -2372,7 +2764,7 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 		"NtDeviceIoControlFile", "NtSetInformationFile",
 		// What the runtime's own components import from ntdll, which they need whether a program loads them at start or later.
 		"DbgPrint", "NtCancelIoFile", "NtCreateSection", "NtCreateNamedPipeFile", "NtFsControlFile", "NtReadFile", "RtlCreateUnicodeStringFromAsciiz", "RtlFreeHeap",
-		"RtlFreeUnicodeString", "RtlDllShutdownInProgress", "RtlGetVersion", "RtlIpv6AddressToStringExW", "RtlIpv6StringToAddressW", "RtlLengthSid", "RtlUnicodeToMultiByteN",
+		"RtlFreeUnicodeString", "LdrRegisterDllNotification", "LdrUnregisterDllNotification", "RtlDllShutdownInProgress", "RtlGetVersion", "RtlIpv6AddressToStringExW", "RtlIpv6StringToAddressW", "RtlLengthSid", "RtlUnicodeToMultiByteN",
 		"RtlUnicodeToMultiByteSize", "RtlIsTextUnicode", "RtlImageNtHeader", "NtDeleteKey",
 		// What the Chromium Embedded Framework imports from ntdll, which the WebBrowser control loads when it first shows a page.
 		"RtlFormatCurrentUserKeyPath", "RtlGetLastNtStatus",
@@ -2454,6 +2846,15 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 			unknown_names[library].push_back(text);
 			unknown_ordinals[library].emplace_back(unknown_storage.emplace_back(text), symbol.ordinal);
 		}
+	// What each library exports is gathered first, then the libraries are made in parallel, each with its traps.
+	struct Library {
+		std::string_view name;
+		std::vector<std::string_view> symbols;
+		std::vector<std::pair<std::string_view, uint16_t>> ordinals;
+		std::vector<std::pair<uint64_t, std::string>> traps;
+	};
+	std::deque<Library> libraries;
+	std::vector<ProviderMaking> makings;
 	for (const auto &name : system_modules) {
 		// The DirectSound component is the system's dsound.dll by any name, path or search; the runtime's own answers only beside a
 		// copy the program ships, or without the component.
@@ -2512,19 +2913,17 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 		if (const auto extra = unknown_ordinals.find(std::string(name)); extra != unknown_ordinals.end())
 			ordinals.insert(ordinals.end(), extra->second.begin(), extra->second.end());
 		PEModule *provider = nullptr;
+		std::string_view preferred;
+		std::string key;
 		const auto found = modules.all().find(name);
 		if (found != modules.all().end() && found->second->runtime_api) {
 			provider = found->second.get();
 		} else if (found != modules.all().end()) {
 			if (!program_may_replace(name))
 				continue;
-			const auto fallback = "system32-" + name;
-			if (!modules.all().contains(fallback)) {
-				auto bytes = runtime_provider(name, 0x180000000ULL, symbols, false, {}, ordinals, guest_paths());
-				const auto base = provider_base(modules, PEImage(bytes).image_size);
-				provider = &modules.add(fallback, moved_provider(std::move(bytes), base), base);
-				provider->runtime_api = true;
-			}
+			key = "system32-" + name;
+			if (modules.all().contains(key))
+				continue;
 		} else {
 			// The common controls are the component's when a program that does not import them loads them later; the provider is
 			// then only the fallback a search of the system directory finds, as it is for a library the program ships.
@@ -2537,38 +2936,41 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 					return library == "comctl32.dll" || library == "comctl32";
 				});
 			});
-			const auto provider_key = program_libraries.contains(name) || late_controls ? "system32-" + name : name;
+			key = program_libraries.contains(name) || late_controls ? "system32-" + name : name;
+			preferred = name;
 			// A later pass over the same names finds the fallback it staged before under the system directory's key.
-			if (const auto staged = modules.all().find(provider_key); staged != modules.all().end()) {
+			if (const auto staged = modules.all().find(key); staged != modules.all().end()) {
 				provider = staged->second.get();
 				if (!provider->runtime_api)
 					continue;
-			} else {
-				auto bytes = runtime_provider(name, 0x180000000ULL, symbols, false, {}, ordinals, guest_paths());
-				const auto base = provider_base(modules, PEImage(bytes).image_size, name);
-				provider = &modules.add(provider_key, moved_provider(std::move(bytes), base), base);
-				provider->runtime_api = true;
 			}
 		}
-		if (!provider)
-			continue;
+		auto &making = libraries.emplace_back(Library{name, std::move(symbols), std::move(ordinals), {}});
+		makings.push_back({std::move(key),
+			[&making] { return runtime_provider(making.name, 0x180000000ULL, making.symbols, false, {}, making.ordinals, guest_paths()); },
+			{}, preferred, provider});
+	}
+	const auto finish = [&](Library &making, PEModule &made) {
+		const auto name = making.name;
+		auto *const provider = &made;
 		// A guest component that implements part of a system library receives those calls directly instead of through a trap.
 		if (provider->runtime_api) {
 			struct Overlay { const char *library, *component, *prefix; };
 			static constexpr Overlay overlays[] = {
 				{"user32.dll", "raven-user32.dll", "raven-user32."}, {"gdi32.dll", "raven-user32.dll", "raven-user32."},
 				{"imm32.dll", "raven-user32.dll", "raven-user32."},
+				{"oledlg.dll", "raven-shell.dll", "raven-shell."}, {"pdh.dll", "raven-shell.dll", "raven-shell."},
 				{"comdlg32.dll", "raven-shell.dll", "raven-shell."},
 				{"ole32.dll", "raven-shell.dll", "raven-shell."}, {"shell32.dll", "raven-shell.dll", "raven-shell."},
 				{"shlwapi.dll", "raven-shell.dll", "raven-shell."}, {"shcore.dll", "raven-shell.dll", "raven-shell."}, {"setupapi.dll", "raven-setupapi.dll", "raven-setupapi."},
-				{"ole32.dll", "raven-storage.dll", "raven-storage."}, {"combase.dll", "raven-shell.dll", "raven-shell."},
+				{"ole32.dll", "raven-storage.dll", "raven-storage."}, {"combase.dll", "raven-shell.dll", "raven-shell."}, {"combase.dll", "raven-storage.dll", "raven-storage."},
 				{"uiautomationcore.dll", "raven-shell.dll", "raven-shell."}, {"runtimeobject.dll", "raven-shell.dll", "raven-shell."},
 				{"api-ms-win-core-winrt-l1-1-0.dll", "raven-shell.dll", "raven-shell."},
 				// The multimedia timers, wave devices, mixer and PlaySound call the program back on guest threads; the clock stays here.
 				{"winmm.dll", "raven-winmm.dll", "raven-winmm."},
 				{"msacm32.dll", "raven-msacm32.dll", "raven-msacm32."},
 				// Cryptographic messages and what is signed with keys that live in the guest.
-				{"crypt32.dll", "raven-crypt32.dll", "raven-crypt32."},
+				{"crypt32.dll", "raven-crypt32.dll", "raven-crypt32."}, {"wintrust.dll", "raven-crypt32.dll", "raven-crypt32."},
 				// The heap, critical sections and the free paths of SRW locks and condition variables run in the guest RTL.
 				{"kernel32.dll", "raven-rtl.dll", "raven-rtl."}, {"kernelbase.dll", "raven-rtl.dll", "raven-rtl."},
 				// The generic AVL tables, critical sections, SRW locks, waits on an address, frame unwinding and the growth of code
@@ -2610,9 +3012,17 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 		if (name != "ntdll.dll")
 			for (const auto &symbol : provider->exports)
 				if (symbol.address && !symbol.names.empty() && symbol.forwarder.empty())
-					traps.emplace(provider->runtime_api ? api_trap_address(*provider, name, symbol.names.at(0), symbol.address) :
+					making.traps.emplace_back(provider->runtime_api ? api_trap_address(*provider, name, symbol.names.at(0), symbol.address) :
 						provider->loaded.base() + symbol.address, symbol.names.at(0));
-	}
+	};
+	for (size_t index = 0; index < makings.size(); ++index)
+		makings[index].finish = [&, index](PEModule &made) { finish(libraries[index], made); };
+	make_providers(modules, std::move(makings), [&](uint32_t size, std::string_view preferred, TakenRanges taken) {
+		return provider_base(modules, size, preferred, taken);
+	});
+	for (auto &library : libraries)
+		for (auto &[address, name] : library.traps)
+			traps.emplace(address, std::move(name));
 	const auto nt=modules.all().find("ntdll.dll");
 	const bool needs_nt=std::any_of(modules.all().begin(),modules.all().end(),[](const auto &item) {
 		return std::any_of(item.second->imports.begin(),item.second->imports.end(),[](const auto &symbol) {
@@ -2635,23 +3045,24 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 					const auto &image=*modules.all().at("ntdll.dll");
 					if (image.runtime_api) {
 						if (const uint32_t number = nt_service_number("ntdll.dll", name)) {
-							generated_services.emplace(number, "Nt" + name.substr(2));
+							const std::string service = "Nt" + std::string(name.substr(2));
+							generated_services.emplace(number, service);
 							// The breakpoint of the stub behind the service: a call the host thread does not answer in the block stops there.
 							if (call_stubs() && stub_at(image.loaded.data(), uint32_t(symbol.address + service_stub)))
-								traps.emplace(image.loaded.base() + symbol.address + service_stub + served_trap, "Nt" + name.substr(2));
+								traps.emplace(image.loaded.base() + symbol.address + service_stub + served_trap, service);
 							continue;
 						}
-						traps.emplace(api_trap_address(image,"ntdll.dll",name,symbol.address),name.starts_with("Zw") ? "Nt"+name.substr(2) : name);
+						traps.emplace(api_trap_address(image,"ntdll.dll",name,symbol.address),name.starts_with("Zw") ? "Nt"+std::string(name.substr(2)) : std::string(name));
 						continue;
 					}
 					const auto bytes=image.image.file_span(symbol.address,11);
 					const bool first=bytes[0]==0xb8 && bytes[5]==0x4c && bytes[6]==0x8b && bytes[7]==0xd1;
 					const bool second=bytes[0]==0x4c && bytes[1]==0x8b && bytes[2]==0xd1 && bytes[3]==0xb8;
 					if ((!first && !second) || bytes[8]!=0x0f || bytes[9]!=0x05 || bytes[10]!=0xc3)
-						throw std::runtime_error("unsupported native NT syscall stub: "+name);
+						throw std::runtime_error("unsupported native NT syscall stub: "+std::string(name));
 					uint32_t number=0;
 					for (size_t byte=0; byte<4; ++byte) number|=uint32_t(bytes[(first ? 1 : 4)+byte])<<(byte*8);
-					services.emplace(image.loaded.base()+symbol.address+10,std::pair{number,name});
+					services.emplace(image.loaded.base()+symbol.address+10,std::pair{number,std::string(name)});
 				}
 #ifdef RAVEN_VULKAN
 	const auto found_vulkan = modules.all().find("vulkan-1.dll");
@@ -2686,24 +3097,10 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	std::vector<LoadedImage *> images;
 	for (const auto &[name, module] : modules.all())
 		images.push_back(&module->loaded);
-	// The API traps, from the images' own bytes: each is an INT3, which a RET follows when the call returns through it.
 	std::map<uint64_t, NativeProcess::ApiTrap> api_traps;
-	{
-		std::map<uint64_t, std::span<const uint8_t>> spans;
-		for (const auto *image : images)
-			spans.emplace(image->base(), image->data());
-		for (const auto &[address, name] : traps) {
-			const auto found = spans.upper_bound(address);
-			const auto *bytes = found == spans.begin() ? nullptr : &std::prev(found)->second;
-			const auto offset = bytes ? address - std::prev(found)->first : 0;
-			if (!bytes || offset >= bytes->size() || (*bytes)[offset] != 0xcc) {
-				char text[96];
-				std::snprintf(text, sizeof text, "native API trap must be an executable INT3: %llx", static_cast<unsigned long long>(address));
-				throw std::runtime_error(text);
-			}
-			api_traps.emplace_hint(api_traps.end(), address, NativeProcess::ApiTrap{0, offset + 1 < bytes->size() && (*bytes)[offset + 1] == 0xc3});
-		}
-	}
+	const ImageTraps image_traps(images);
+	for (const auto &[address, name] : traps)
+		api_traps.emplace_hint(api_traps.end(), address, image_traps.at(address));
 	// Stubs of exports forwarded to a component keep their breakpoint; trapping them lets callers that read the export table directly
 	// reach the component's implementation with their own stack frame intact.
 	std::unordered_map<uint64_t, uint64_t> forwarded_traps;
@@ -2720,21 +3117,199 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 			if (traps.contains(stub) || offset >= bytes.size() || bytes[offset] != 0xcc)
 				continue;
 			try {
-				forwarded_traps.emplace(stub, modules.resolve({name, symbol.names.front(), 0, false, 0}));
+				forwarded_traps.emplace(stub, modules.resolve({name, std::string(symbol.names.front()), 0, false, 0}));
 				api_traps.emplace(stub, NativeProcess::ApiTrap{0, offset + 1 < bytes.size() && bytes[offset + 1] == 0xc3});
 			} catch (const std::runtime_error &) {
 			}
 		}
 	}
-	// The prefix's registry is read before a warm host stops: each start forked from it reads only what changed since. The runtime's
-	// components are in place first, as the registry registers the classes their lists name.
-	const auto prefix = NativePrefix::from_environment();
-	prefix.place_runtime_components(std::filesystem::path(bootstrap).parent_path());
-	NativeRegistry hive(prefix.registry_file());
+	// The prefix's registry is read before a warm host stops: each start forked from it reads only what changed since.
+	const RegistryPlace hive_place = opening.get();
+	NativeRegistry &hive = *hive_place;
+	const bool parallel = std::getenv("RAVEN_PARALLEL") != nullptr;
+	std::map<uint64_t, std::string> served_names;
+	// Every stub by the API it serves, for what RAVEN_CYCLES reports; made only when it reports, as it copies thousands of names.
+	const bool cycles_named = CallCycles::instance().enabled();
+	std::map<uint64_t, std::string> stub_names;
+	// The pointers live in the module images, which outlast this process: they are cleared when it ends so that another process mapping
+	// the same images starts with its stubs trapping.
+	// Outlives the pointers below, one of which is in it.
+	std::shared_ptr<uint8_t> service_view;
+	ServiceQuery service_query;
+	struct ServedPointers {
+		std::vector<uint8_t *> places;
+		std::vector<std::pair<uint8_t *, std::array<uint8_t, 12>>> entries;
+		std::vector<std::pair<uint8_t *, std::array<uint8_t, 7>>> tails;
+		// Has a stub load its thread's block through GS; every completion trap keeps its offset.
+		void take_thread_block(uint8_t *stub)
+		{
+			std::array<uint8_t, 12> previous{};
+			std::copy_n(stub, previous.size(), previous.begin());
+			entries.emplace_back(stub, previous);
+			std::copy(served_stub::local_block().begin(), served_stub::local_block().end(), stub);
+		}
+		~ServedPointers()
+		{
+			// Images that end with this process serve no other, and writing to them would first copy what a warm host lent.
+			if (ends_with_process)
+				return;
+			for (auto *place : places)
+				std::memset(place, 0, 8);
+			for (const auto &[place, bytes] : entries)
+				std::copy(bytes.begin(), bytes.end(), place);
+			for (const auto &[place, bytes] : tails)
+				std::copy(bytes.begin(), bytes.end(), place);
+		}
+	} served_pointers;
+	std::vector<uint64_t> called_stubs;
+	CallNames beside_names;
+	for (const auto &[module_key, module] : modules.all()) {
+		if (!module->runtime_api)
+			continue;
+		const std::string_view module_name = module_key.starts_with("system32-") ? std::string_view(module_key).substr(9) : std::string_view(module_key);
+		for (const auto &symbol : module->exports) {
+			// The clock and the tick counts only read calibration; their pointers are safe while other threads run.
+			const auto *prelude = symbol.address && !symbol.names.empty() && symbol.forwarder.empty() ?
+				placed_block_prelude(module->loaded.data(), module_name, symbol.names.at(0), symbol.address) : nullptr;
+			if (symbol.address && !symbol.names.empty() && symbol.forwarder.empty() && !guest_event_api(module_name, symbol.names.at(0)) &&
+				!drawn_api(module_name, symbol.names.at(0)) && (guest_clock_api(module_name, symbol.names.at(0)) || prelude == &tick_prelude() || (!parallel && prelude) ||
+					(parallel && answer_wrapper_at(module->loaded.data(), symbol.address)) ||
+					(parallel && prelude && self_checked_api(module_name, symbol.names.at(0)))) &&
+				served_stub_rva(module->loaded.data(), module_name, symbol.names.at(0), symbol.address) != symbol.address) {
+				auto image = module->loaded.data();
+				int32_t displacement = 0;
+				std::memcpy(&displacement, image.data() + symbol.address + 3, 4);
+				served_pointers.places.push_back(image.data() + symbol.address + 7 + displacement);
+			}
+		}
+	}
+	for (const auto &[module_key, module] : modules.all()) {
+		if (!module->runtime_api)
+			continue;
+		const std::string_view module_name = module_key.starts_with("system32-") ? std::string_view(module_key).substr(9) : std::string_view(module_key);
+		for (const auto &symbol : module->exports) {
+			if (!symbol.address || symbol.names.empty() || !symbol.forwarder.empty())
+				continue;
+			auto image = module->loaded.data();
+			const uint32_t stub = served_stub_rva(image, module_name, symbol.names.at(0), symbol.address);
+			if (!served_api(module_name, symbol.names.at(0))) {
+				// A call the thread's host thread answers: its stub takes the thread's block as the served ones do.
+				if (!call_stubs() || !parallel || !stub_at(image, stub) || image[stub] != 0x4c || changes_context(symbol.names.at(0)))
+					continue;
+				served_pointers.take_thread_block(image.data() + stub);
+				called_stubs.push_back(module->loaded.base() + stub);
+				if (cycles_named)
+					stub_names.emplace(module->loaded.base() + stub, symbol.names.at(0));
+				if (beside_api(module_name, symbol.names.at(0)))
+					beside_names.emplace(module->loaded.base() + stub, symbol.names.at(0));
+				continue;
+			}
+			if (parallel) {
+				served_pointers.take_thread_block(image.data() + stub);
+			} else {
+				int32_t displacement = 0;
+				std::memcpy(&displacement, image.data() + stub + 3, 4);
+				served_pointers.places.push_back(image.data() + stub + 7 + displacement);
+			}
+			served_names.emplace(module->loaded.base() + stub, symbol.names.at(0));
+			// With a host thread for each guest thread these calls are answered as the others are: their handlers may need the guest
+			// stopped, which only the thread's own host thread can do.
+			if (call_stubs() && parallel) {
+				called_stubs.push_back(module->loaded.base() + stub);
+				if (beside_api(module_name, symbol.names.at(0)))
+					beside_names.emplace(module->loaded.base() + stub, symbol.names.at(0));
+				std::array<uint8_t, 7> previous{};
+				std::copy_n(image.data() + stub + served_tail, previous.size(), previous.begin());
+				served_pointers.tails.emplace_back(image.data() + stub + served_tail, previous);
+				std::copy(served_stub::asked_tail().begin(), served_stub::asked_tail().end(), image.data() + stub + served_tail);
+			}
+		}
+	}
+	// A service's entry leads to a stub its thread's host thread answers, as the other calls' stubs. The services that act on the
+	// thread's registers keep the system call, as their calls keep the breakpoint.
+	std::map<uint32_t, uint64_t> entered;
+	if (const auto ntdll = modules.all().find("ntdll.dll"); ntdll != modules.all().end() && ntdll->second->runtime_api)
+		if (call_stubs() && parallel)
+			for (const auto &symbol : ntdll->second->exports) {
+				if (!symbol.address || symbol.names.empty() || !symbol.forwarder.empty())
+					continue;
+				const uint32_t number = nt_service_number("ntdll.dll", symbol.names.at(0));
+				const std::string service = number ? "Nt" + std::string(symbol.names.at(0).substr(2)) : std::string();
+				auto image = ntdll->second->loaded.data();
+				const auto stub = uint32_t(symbol.address + service_stub);
+				if (!number || changes_context(service) || entered.contains(number) || !stub_at(image, stub))
+					continue;
+				served_pointers.take_thread_block(image.data() + stub);
+				const uint64_t address = ntdll->second->loaded.base() + stub;
+				entered.emplace(number, address);
+				called_stubs.push_back(address);
+				if (cycles_named)
+					stub_names.emplace(address, service);
+				if (beside_api("ntdll.dll", service))
+					beside_names.emplace(address, service);
+			}
+	std::vector<uint64_t> served_stubs, yield_traps, queued_stubs;
+	for (const auto &[stub, name] : served_names) {
+		served_stubs.push_back(stub);
+		yield_traps.push_back(stub + served_yield);
+		if (parallel && std::getenv("RAVEN_QUEUED_GRAPHICS") &&
+			(queued_arguments("vulkan-1.dll", name) || queued_arguments("opengl32.dll", name)))
+			queued_stubs.push_back(stub);
+	}
+	// A thread inside a commit prelude must not lose the processor between taking a log slot and filling it: the prelude counts as a
+	// served stub for the scheduler, in two pieces as it is longer than one.
+	for (const auto &[module_key, module] : modules.all())
+		if (module->runtime_api) {
+			const std::string_view module_name = module_key.starts_with("system32-") ? std::string_view(module_key).substr(9) : std::string_view(module_key);
+			for (const auto &symbol : module->exports)
+				if (symbol.address && !symbol.names.empty() && symbol.forwarder.empty() && guest_commit_api(module_name, symbol.names.at(0)) &&
+					served_stub_rva(module->loaded.data(), module_name, symbol.names.at(0), symbol.address) != symbol.address)
+					for (const uint64_t piece : {uint64_t(0), uint64_t(served_trap)})
+						served_stubs.push_back(module->loaded.base() + symbol.address + piece);
+		}
+	// So must one between taking the screen context and reading which it is, or reading a window's or a region's record.
+	for (const auto &[module_key, module] : modules.all())
+		if (module->runtime_api) {
+			const std::string_view module_name = module_key.starts_with("system32-") ? std::string_view(module_key).substr(9) : std::string_view(module_key);
+			for (const auto &symbol : module->exports)
+				if (symbol.address && !symbol.names.empty() && symbol.forwarder.empty() && (module_name == "user32.dll" || module_name == "ntdll.dll" ||
+						(module_name == "gdi32.dll" && (symbol.names.at(0) == "RectInRegion" ||
+						symbol.names.at(0) == "PtInRegion" || symbol.names.at(0) == "GetRgnBox"))))
+					if (const auto *prelude = placed_block_prelude(module->loaded.data(), module_name, symbol.names.at(0), symbol.address);
+						prelude && prelude != &screen_release_dc_prelude() &&
+						served_stub_rva(module->loaded.data(), module_name, symbol.names.at(0), symbol.address) != symbol.address)
+						for (uint64_t piece = 0; piece < prelude->size(); piece += served_trap)
+							served_stubs.push_back(module->loaded.base() + symbol.address + piece);
+		}
+	// Where each library lies, as the loader's lists name it: the starts of a warm host do not look for the files again.
+	std::unordered_map<const PEModule *, std::u16string> locations;
+	for (const NativePaths files(prefix); const auto &[name, module] : modules.all())
+		locations.emplace(module.get(), module_location(*module, entry, launch ? launch->image_path : from_utf8(entry.name), files));
+	// The words of the images this process writes for the guest to read: the block's address in front of the calls the guest answers.
+	std::vector<uint8_t *> written = served_pointers.places, event_pointers;
+	std::vector<NativeProcess::GuestWindow> event_windows;
+	for (const auto &[module_key, module] : modules.all()) {
+		const std::string_view module_name = module_key.starts_with("system32-") ? std::string_view(module_key).substr(9) : std::string_view(module_key);
+		if (module->runtime_api)
+			for (const auto &symbol : module->exports)
+				if (symbol.address && !symbol.names.empty() && symbol.forwarder.empty() &&
+					placed_block_prelude(module->loaded.data(), module_name, symbol.names.at(0), symbol.address)) {
+					auto image = module->loaded.data();
+					int32_t displacement = 0;
+					std::memcpy(&displacement, image.data() + symbol.address + 3, 4);
+					written.push_back(image.data() + symbol.address + 7 + displacement);
+					if (guest_event_api(module_name, symbol.names.at(0))) {
+						event_pointers.push_back(written.back());
+						event_windows.push_back(event_window(module->loaded.base() + symbol.address, symbol.names.at(0)));
+					}
+				}
+	}
+	std::sort(called_stubs.begin(), called_stubs.end());
 	// A warm host stops here, before the guest process exists: each start forked from it goes on with images of its own.
 	warm_point([&] {
+		// The runtime's own libraries lend their pages, but not where the program's Vulkan commands are put later.
 		for (const auto &[name, module] : modules.all())
-			module->loaded.detach();
+			module->loaded.detach(name != "vulkan-1.dll" && (module->runtime_api || name.starts_with("raven-")), written);
 	});
 	const auto runtime_directory = std::filesystem::path(bootstrap).parent_path();
 	const bool vulkan_inprocess = vulkan_inprocess_requested() && modules.all().contains("vulkan-1.dll") &&
@@ -2742,16 +3317,42 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	NativeProcess process(images, vulkan_inprocess ? (runtime_directory / "raven-bootstrap-linux").string() : bootstrap, timeout,
 		NativeMode::x64, entry.image.stack_reserve);
 	process.add_api_traps(std::move(api_traps));
+	if (ends_with_process)
+		process.leave_api_traps();
 	// A start a warm host forked ahead has no time limit until its request comes (warm_ready below).
 	auto deadline = std::chrono::steady_clock::now() + (warm_waiting() ? std::chrono::milliseconds(86400000) : timeout);
 	NativeEnvironment environment(process, entry.loaded.base(), uint32_t(::getpid()), 1);
-	// Placed silently by default; RAVEN_VULKAN_INPROCESS=1 asks for it by name, and is told that it took place.
-	if (vulkan_inprocess) {
+	// The Vulkan library and its driver enter the program's process with its first Vulkan call, as most programs make none. The first
+	// thread is bound to the Linux side here, the others as they start (NativeProcess::new_thread); without a selector the calls stay
+	// with the runtime's bridge.
+	const PEModule *const guest_vulkan = vulkan_inprocess && process.linux_side() &&
+		process.bind_linux_thread(process.context().registers.gs_base, process.save_thread(false).task) ?
+		modules.all().at("vulkan-1.dll").get() : nullptr;
+	enum class VulkanEntry { absent, entering, placed };
+	std::atomic<VulkanEntry> vulkan_entry{VulkanEntry::absent};
+	// The breakpoints of the exports that are the guest's own commands once it has entered; the runtime's doors beside them stay.
+	const auto vulkan_command = [&](uint64_t trap) {
+		if (!guest_vulkan || trap < guest_vulkan->loaded.base() || trap - guest_vulkan->loaded.base() >= guest_vulkan->image.image_size)
+			return false;
+		static constexpr std::string_view doors[] = RAVEN_VULKAN_DOOR_NAMES;
+		const auto name = traps.find(trap);
+		return name != traps.end() && std::find(std::begin(doors), std::end(doors), name->second) == std::end(doors);
+	};
+	const auto enter_vulkan = [&] {
+		auto expected = VulkanEntry::absent;
+		if (!vulkan_entry.compare_exchange_strong(expected, VulkanEntry::entering)) {
+			// Another thread brings it in: this one comes back to its breakpoint until the command is there.
+			if (expected == VulkanEntry::entering)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			return;
+		}
 		const size_t placed = place_vulkan_in_guest(process, *modules.all().at("vulkan-1.dll"),
 			runtime_directory / RAVEN_VULKAN_INPROCESS_LIBRARY);
+		vulkan_entry = VulkanEntry::placed;
+		// Silent by default; RAVEN_VULKAN_INPROCESS=1 asks for it by name, and is told that it took place.
 		if (const char *setting = std::getenv("RAVEN_VULKAN_INPROCESS"); setting && std::string_view(setting) == "1")
 			std::fprintf(stderr, "raven: Vulkan in the program's process: %zu commands\n", placed);
-	}
+	};
 	const bool has_launch = launch.has_value();
 	if (!launch) {
 		NativeLaunch initial;
@@ -2786,7 +3387,8 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	}
 	environment.prepare_parameters(*launch,standard_handles);
 	ApiRegistry api_registry, desktop_api;
-	NativeLoaderData loader_data(process, environment.peb(), modules, entry);
+	api_registry.reserve(8192);
+	desktop_api.reserve(2048);
 	// Compilers can address executable TLS through slot zero without reading its index.
 	auto tls_order = order;
 	std::erase(tls_order, &entry);
@@ -2831,9 +3433,13 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 		[&windows](uint64_t window) { const DesktopScope desktop_scope; return windows.client_size(window); },
 		[&windows](uint64_t window) { const DesktopScope desktop_scope; return windows.shown(window); },
 		windows.host_platform(),
-		[&windows]() { const DesktopScope desktop_scope; return windows.host_display(); }};
+		[&windows]() { const DesktopScope desktop_scope; return windows.host_display(); },
+		[&windows](const HostSurface &surface, std::span<const SharedFrame> images, uint32_t width, uint32_t height, bool red_first) {
+			return windows.shared_frames(surface, images, width, height, red_first);
+		}};
 	vulkan.set_surface_source(surface_source);
 	VulkanPresenter presenter(process, surface_source);
+	presenter.set_handle_table(kernel_objects);
 #endif
 	const auto remaining = [&] { return std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()); };
 	size_t debug_bytes=0;
@@ -2954,6 +3560,19 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 					result = process.resume(budget);
 					continue;
 				}
+			// A command of the guest's own Vulkan runs from its export once the library is in.
+			if (!service_name && vulkan_command(result.value)) {
+				enter_vulkan();
+				auto native = process.context();
+				native.registers.rip = result.value;
+				native.registers.orig_rax = uint64_t(-1);
+				process.redirect(native, process.callback_depth());
+				budget = remaining();
+				if (budget.count() <= 0)
+					return NativeResult{NativeStop::timeout, 0, result.instruction, 0};
+				result = process.resume(budget);
+				continue;
+			}
 			const auto found = traps.find(result.value);
 			if (!service_name && found == traps.end()) {
 				// A breakpoint that is no API: where it sits and who reached it.
@@ -2976,7 +3595,10 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 				"SetRectRgn", "OffsetRgn", "CombineRgn", "ActivateActCtx", "DeactivateActCtx", "FindAtomW", "AddAtomW", "DeleteAtom",
 				"GetActiveWindow", "GetKeyState", "GetAsyncKeyState", "GetCapture", "GetFocus", "GetCursorPos", "ReleaseMutex",
 				"EventProviderEnabled", "GetSystemTimeAsFileTime", "GetSystemTimePreciseAsFileTime", "GetProcAddress", "FindResourceW",
-				"GetCurrentInputMessageSource", "GetWindowThreadProcessId", "GetClassNameW", "GetClassLongPtrW", "GetClassLongW"};
+				"GetCurrentInputMessageSource", "GetWindowThreadProcessId", "GetClassNameW", "GetClassLongPtrW", "GetClassLongW",
+				"SetEvent", "ResetEvent", "ReleaseSemaphore", "Sleep", "SleepEx", "NtDelayExecution", "SwitchToThread", "WriteFile", "ReadFile",
+				"GetEnvironmentVariableA", "GetEnvironmentVariableW", "QueryPerformanceCounter", "QueryPerformanceFrequency",
+				"WaitOnAddress", "WakeByAddressSingle", "WakeByAddressAll"};
 			// A waiting thread's condition is looked at again after any call but those that end no wait, which say so here: they ask for
 			// state, draw, or work on memory, and they are most of what a program calls.
 			static const std::unordered_set<std::string_view> inert{"GetWindowThreadProcessId", "GetKeyState", "GetAsyncKeyState", "LPtoDP",
@@ -2995,14 +3617,17 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 				"CreateCompatibleDC", "CreateCompatibleBitmap", "CreateSolidBrush", "CreatePen", "GdiFlush", "GetLastError", "SetLastError",
 				"GetProcAddress", "GetModuleHandleW", "GetModuleHandleExW", "EventProviderEnabled", "MultiByteToWideChar",
 				"WideCharToMultiByte", "lstrcmpiW", "lstrlenW", "CompareStringOrdinal", "GetCurrentThreadId", "GetCurrentProcessId",
-				"IsProcessorFeaturePresent", "RavenCanvasPixels", "RavenCanvasCreate", "RavenCanvasSize", "RavenCanvasBounds",
+				"IsProcessorFeaturePresent", "RavenCanvasPixels", "RavenCanvasShow", "RavenCanvasCreate", "RavenCanvasSize", "RavenCanvasBounds",
 				"RavenCanvasBatch", "GetKeyboardState", "GetQueueStatus", "GetInputState", "GetMessageTime", "GetMessagePos",
 				"GetDoubleClickTime", "GetMonitorInfoW", "MonitorFromWindow", "MonitorFromPoint", "MonitorFromRect"};
 			// Nor do the calls that read state or draw, nor changes of a window's own data and properties or taking its contexts: they put
 			// nothing in a queue, and a window they leave needing paint wakes its thread itself (see NativeWindows::set_tell).
 			const auto own_window = [&] {
+				const auto kind = desktop_call_of(api_name).window;
+				if (kind == DesktopCall::Window::none)
+					return false;
 				const DesktopSharedScope shared;
-				return window_call(api_name, process.api_arguments(2), std::as_const(desktop_objects)).has_value();
+				return window_call(kind, process.api_arguments(2), std::as_const(desktop_objects)).has_value();
 			};
 			if (!keep_quiet.contains(api_name) && !inert.contains(api_name) && !own_window())
 				windows.wake(environment.thread_id());
@@ -3074,7 +3699,7 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 					std::cerr << " on thread " << threads_ptr->current_id();
 				std::cerr << '\n';
 			}
-			if (const char *spec = std::getenv("RAVEN_STEP")) {
+			if (static const char *const spec = std::getenv("RAVEN_STEP"); spec) {
 				// Diagnosis aid: NAME:OCCURRENCE:COUNT single-steps COUNT instructions after the OCCURRENCE-th return of NAME.
 				static std::map<std::string,int> seen;
 				const std::string text(spec);
@@ -3189,6 +3814,13 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 					return NativeResult{NativeStop::timeout,0,result.instruction,0};
 				result=process.resume(budget);
 				continue;
+			} catch (const std::exception &failure) {
+				const auto error = call_failure(failure, api_name);
+				if (!error)
+					throw;
+				environment.set_last_error(*error);
+				process.return_api(0);
+				dispatched = true;
 			}
 			// A surface released through the desktop's other handlers is unmapped as the call ends too (see NativeWindows::finish_call).
 			if (desktop_scope)
@@ -3293,6 +3925,14 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 		return result;
 	};
 	NativePaths paths(prefix);
+	LoaderLists loader_lists(process, environment.peb(), modules, entry,
+		[&](const PEModule &module) {
+			const auto known = locations.find(&module);
+			return known != locations.end() ? known->second : module_location(module, entry, launch->image_path, paths);
+		});
+	// A library loaded later may take the place of one of these.
+	locations.clear();
+	loader_lists.register_api(api_registry);
 	if (launch && !launch->directory.empty())
 		paths.set_current(launch->directory);
 	desktop.set_section_source([&](uint64_t handle) -> std::optional<std::pair<int, uint64_t>> {
@@ -3301,6 +3941,7 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 			return std::nullopt;
 		return std::make_pair(section->descriptor, section->size);
 	});
+	desktop.set_dos_paths([&paths](const std::string &host) { return paths.dos(host); });
 	desktop.set_host_files([&paths](std::u16string_view path) -> std::optional<std::vector<uint8_t>> {
 		const auto resolved = paths.resolve(path);
 		if (!resolved || !resolved->exists || !std::filesystem::is_regular_file(resolved->host))
@@ -3337,9 +3978,12 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	windows.set_idle_sources([&threads](std::chrono::steady_clock::time_point limit) { return threads.idle_until(limit); },
 		[&threads](std::vector<pollfd> &descriptors) { threads.idle_descriptors(descriptors); }, [&threads] { threads.drain_wake(); });
 	KernelContext kernel{process, environment, memory, allocator, kernel_objects, threads, paths, modules, entry, *launch, invoke};
+	const ActivationContextsOfProcess contexts_of_process;
 	// Arriving input wakes the administrative thread, which takes it in (NativeWindows::take_arriving_input).
-	threads.set_watched([reactor = kernel.reactor, &windows](std::vector<pollfd> &descriptors) {
+	threads.set_watched([reactor = kernel.reactor, &windows, &threads](std::vector<pollfd> &descriptors) {
 		reactor->watch(descriptors);
+		if (watch_processes(descriptors))
+			threads.signaled();
 		if (const int input = windows.input_descriptor(); input >= 0)
 			descriptors.push_back({input, POLLIN, 0});
 	});
@@ -3348,6 +3992,17 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 		windows.take_arriving_input();
 	});
 	kernel.reactor->set_watch_added([&threads](int descriptor, short events) { threads.watch_added(descriptor, events); });
+	{
+		// These change the tables the desktop lock guards.
+		const DesktopScope desktop_scope;
+		windows.set_control_panel(control_panel_of(hive));
+		windows.start_process_context(dpi_context::of_manifest(program_manifest(entry.image)));
+	}
+	windows.set_clipboard_paths({[&paths](const std::filesystem::path &host) { return paths.dos(host); },
+		[&paths](std::u16string_view name) {
+			const auto found = paths.resolve(name);
+			return found && !found->denied ? found->host : std::filesystem::path();
+		}});
 	windows.set_global_memory({[&allocator](uint64_t size) { return allocator.allocate(size,true); },
 		[&allocator](uint64_t handle) { return allocator.data(handle); }, [&allocator](uint64_t block) { return allocator.size(block); },
 		[&allocator](uint64_t handle) { return allocator.release(handle); }});
@@ -3383,159 +4038,16 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 		throw std::runtime_error("cannot map the served call block");
 	const uint64_t served_guest = process.map_shared(served_file, 4096);
 	close(served_file);
-	std::map<uint64_t, std::string> served_names;
-	// Every stub by the API it serves, for what RAVEN_CYCLES reports; made only when it reports, as it copies thousands of names.
-	const bool cycles_named = CallCycles::instance().enabled();
-	std::map<uint64_t, std::string> stub_names;
-	// The pointers live in the module images, which outlast this process: they are cleared when it ends so that another process mapping
-	// the same images starts with its stubs trapping.
-	struct ServedPointers {
-		std::vector<uint8_t *> places;
-		std::vector<std::pair<uint8_t *, std::array<uint8_t, 12>>> entries;
-		std::vector<std::pair<uint8_t *, std::array<uint8_t, 7>>> tails;
-		~ServedPointers()
-		{
-			for (auto *place : places)
-				std::memset(place, 0, 8);
-			for (const auto &[place, bytes] : entries)
-				std::copy(bytes.begin(), bytes.end(), place);
-			for (const auto &[place, bytes] : tails)
-				std::copy(bytes.begin(), bytes.end(), place);
-		}
-	} served_pointers;
-	std::vector<uint64_t> called_stubs;
-	std::map<uint64_t, std::string> beside_names;
-	for (const auto &[module_key, module] : modules.all()) {
-		if (!module->runtime_api)
-			continue;
-		const std::string_view module_name = module_key.starts_with("system32-") ? std::string_view(module_key).substr(9) : std::string_view(module_key);
-		for (const auto &symbol : module->exports) {
-			// The clock and the tick counts only read calibration; their pointers are safe while other threads run.
-			const auto *prelude = symbol.address && !symbol.names.empty() && symbol.forwarder.empty() ?
-				placed_block_prelude(module->loaded.data(), module_name, symbol.names.at(0), symbol.address) : nullptr;
-			if (symbol.address && !symbol.names.empty() && symbol.forwarder.empty() && !guest_event_api(module_name, symbol.names.at(0)) &&
-				(guest_clock_api(module_name, symbol.names.at(0)) || prelude == &tick_prelude() || (!process.parallel() && prelude) ||
-					(process.parallel() && answer_wrapper_at(module->loaded.data(), symbol.address)) ||
-					(process.parallel() && prelude && self_checked_api(module_name, symbol.names.at(0)))) &&
-				served_stub_rva(module->loaded.data(), module_name, symbol.names.at(0), symbol.address) != symbol.address) {
-				auto image = module->loaded.data();
-				int32_t displacement = 0;
-				std::memcpy(&displacement, image.data() + symbol.address + 3, 4);
-				std::memcpy(image.data() + symbol.address + 7 + displacement, &served_guest, 8);
-				served_pointers.places.push_back(image.data() + symbol.address + 7 + displacement);
-			}
-			if (!symbol.address || symbol.names.empty() || !symbol.forwarder.empty())
-				continue;
-			auto image = module->loaded.data();
-			const uint32_t stub = served_stub_rva(image, module_name, symbol.names.at(0), symbol.address);
-			if (!served_api(module_name, symbol.names.at(0))) {
-				// A call the thread's host thread answers: its stub takes the thread's block as the served ones do.
-				if (!call_stubs() || !process.parallel() || !stub_at(image, stub) || image[stub] != 0x4c || changes_context(symbol.names.at(0)))
-					continue;
-				std::array<uint8_t, 12> previous{};
-				std::copy_n(image.data() + stub, previous.size(), previous.begin());
-				served_pointers.entries.emplace_back(image.data() + stub, previous);
-				std::copy(served_stub::local_block().begin(), served_stub::local_block().end(), image.data() + stub);
-				called_stubs.push_back(module->loaded.base() + stub);
-				if (cycles_named)
-					stub_names.emplace(module->loaded.base() + stub, symbol.names.at(0));
-				if (beside_api(module_name, symbol.names.at(0)))
-					beside_names.emplace(module->loaded.base() + stub, symbol.names.at(0));
-				continue;
-			}
-			if (process.parallel()) {
-				std::array<uint8_t, 12> previous{};
-				std::copy_n(image.data() + stub, previous.size(), previous.begin());
-				served_pointers.entries.emplace_back(image.data() + stub, previous);
-				// Load this thread's block through GS; keep every completion trap at its original offset.
-				std::copy(served_stub::local_block().begin(), served_stub::local_block().end(), image.data() + stub);
-			} else {
-				int32_t displacement = 0;
-				std::memcpy(&displacement, image.data() + stub + 3, 4);
-				std::memcpy(image.data() + stub + 7 + displacement, &served_guest, 8);
-				served_pointers.places.push_back(image.data() + stub + 7 + displacement);
-			}
-			served_names.emplace(module->loaded.base() + stub, symbol.names.at(0));
-			// With a host thread for each guest thread these calls are answered as the others are: their handlers may need the guest
-			// stopped, which only the thread's own host thread can do.
-			if (call_stubs() && process.parallel()) {
-				called_stubs.push_back(module->loaded.base() + stub);
-				if (beside_api(module_name, symbol.names.at(0)))
-					beside_names.emplace(module->loaded.base() + stub, symbol.names.at(0));
-				std::array<uint8_t, 7> previous{};
-				std::copy_n(image.data() + stub + served_tail, previous.size(), previous.begin());
-				served_pointers.tails.emplace_back(image.data() + stub + served_tail, previous);
-				std::copy(served_stub::asked_tail().begin(), served_stub::asked_tail().end(), image.data() + stub + served_tail);
-			}
-		}
-	}
-	// A service's entry leads to a stub its thread's host thread answers, as the other calls' stubs. The services that act on the
-	// thread's registers keep the system call, as their calls keep the breakpoint.
+	for (auto *place : served_pointers.places)
+		std::memcpy(place, &served_guest, 8);
 	uint64_t timed_service_return = 0;
-	if (const auto ntdll = modules.all().find("ntdll.dll"); ntdll != modules.all().end() && ntdll->second->runtime_api) {
-		std::map<uint32_t, uint64_t> entered;
-		if (call_stubs() && process.parallel())
-			for (const auto &symbol : ntdll->second->exports) {
-				if (!symbol.address || symbol.names.empty() || !symbol.forwarder.empty())
-					continue;
-				const uint32_t number = nt_service_number("ntdll.dll", symbol.names.at(0));
-				const std::string service = number ? "Nt" + symbol.names.at(0).substr(2) : std::string();
-				auto image = ntdll->second->loaded.data();
-				const auto stub = uint32_t(symbol.address + service_stub);
-				if (!number || changes_context(service) || entered.contains(number) || !stub_at(image, stub))
-					continue;
-				std::array<uint8_t, 12> previous{};
-				std::copy_n(image.data() + stub, previous.size(), previous.begin());
-				served_pointers.entries.emplace_back(image.data() + stub, previous);
-				std::copy(served_stub::local_block().begin(), served_stub::local_block().end(), image.data() + stub);
-				const uint64_t address = ntdll->second->loaded.base() + stub;
-				entered.emplace(number, address);
-				called_stubs.push_back(address);
-				if (cycles_named)
-					stub_names.emplace(address, service);
-				if (beside_api("ntdll.dll", service))
-					beside_names.emplace(address, service);
-			}
-		timed_service_return = map_service_page(process, entered);
-	}
+	if (const auto ntdll = modules.all().find("ntdll.dll"); ntdll != modules.all().end() && ntdll->second->runtime_api)
+		timed_service_return = map_service_page(process, entered, service_view, service_query);
 	if (cycles_named) {
 		stub_names.insert(served_names.begin(), served_names.end());
 		CallCycles::instance().set_names(std::move(stub_names));
 	}
-	std::vector<uint64_t> served_stubs, yield_traps, queued_stubs;
-	for (const auto &[stub, name] : served_names) {
-		served_stubs.push_back(stub);
-		yield_traps.push_back(stub + served_yield);
-		if (process.parallel() && std::getenv("RAVEN_QUEUED_GRAPHICS") &&
-			(queued_arguments("vulkan-1.dll", name) || queued_arguments("opengl32.dll", name)))
-			queued_stubs.push_back(stub);
-	}
-	// A thread inside a commit prelude must not lose the processor between taking a log slot and filling it: the prelude counts as a
-	// served stub for the scheduler, in two pieces as it is longer than one.
-	for (const auto &[module_key, module] : modules.all())
-		if (module->runtime_api) {
-			const std::string_view module_name = module_key.starts_with("system32-") ? std::string_view(module_key).substr(9) : std::string_view(module_key);
-			for (const auto &symbol : module->exports)
-				if (symbol.address && !symbol.names.empty() && symbol.forwarder.empty() && guest_commit_api(module_name, symbol.names.at(0)) &&
-					served_stub_rva(module->loaded.data(), module_name, symbol.names.at(0), symbol.address) != symbol.address)
-					for (const uint64_t piece : {uint64_t(0), uint64_t(served_trap)})
-						served_stubs.push_back(module->loaded.base() + symbol.address + piece);
-		}
-	// So must one between taking the screen context and reading which it is, or reading a window's or a region's record.
-	for (const auto &[module_key, module] : modules.all())
-		if (module->runtime_api) {
-			const std::string_view module_name = module_key.starts_with("system32-") ? std::string_view(module_key).substr(9) : std::string_view(module_key);
-			for (const auto &symbol : module->exports)
-				if (symbol.address && !symbol.names.empty() && symbol.forwarder.empty() && (module_name == "user32.dll" || module_name == "ntdll.dll" ||
-						(module_name == "gdi32.dll" && (symbol.names.at(0) == "RectInRegion" ||
-						symbol.names.at(0) == "PtInRegion" || symbol.names.at(0) == "GetRgnBox"))))
-					if (const auto *prelude = placed_block_prelude(module->loaded.data(), module_name, symbol.names.at(0), symbol.address);
-						prelude && prelude != &screen_release_dc_prelude() &&
-						served_stub_rva(module->loaded.data(), module_name, symbol.names.at(0), symbol.address) != symbol.address)
-						for (uint64_t piece = 0; piece < prelude->size(); piece += served_trap)
-							served_stubs.push_back(module->loaded.base() + symbol.address + piece);
-		}
-	start_guest_events(process, modules, served_pointers.places);
+	start_guest_events(process, std::move(event_windows), std::move(event_pointers), served_pointers.places, service_query);
 	// The guest's events leave with the process: the next one in this runtime starts without them.
 	struct GuestEventsEnd {
 		~GuestEventsEnd()
@@ -3685,6 +4197,9 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	std::function<std::optional<uint64_t>(std::string_view, const GeneratedCommand *, const uint64_t *)> graphics_beside;
 	// The Vulkan calls the generated commands answer, found once for each stub rather than by name for each call.
 	std::unordered_map<uint64_t, const GeneratedCommand *> vulkan_routes;
+	std::unordered_map<uint64_t, BesideCall> beside_calls;
+	for (const auto &[stub, name] : beside_names)
+		describe_beside_call(beside_calls[stub], name);
 #ifdef RAVEN_VULKAN
 	for (const auto &[stub, name] : beside_names)
 		if (const auto *route = name.starts_with("vk") ? VulkanBridge::beside_route(name) : nullptr)
@@ -3721,21 +4236,23 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	if (process.parallel() && (!event_stubs.empty() || !address_stubs.empty() || !address_wait_stubs.empty() || !semaphore_stubs.empty() ||
 		!mutex_stubs.empty() || !beside_names.empty()))
 		process.set_concurrent_served([&process, &environment, &api_registry, &threads, &kernel_objects, &kernel, &memory, event_stubs, address_stubs,
-			address_wait_stubs, semaphore_stubs, mutex_stubs, multiple_stubs, beside_names, &windows, &desktop_objects, &desktop_api, graphics_beside,
+			address_wait_stubs, semaphore_stubs, mutex_stubs, multiple_stubs, &beside_calls, &windows, &desktop_objects, &desktop_api, graphics_beside,
 			sleep_beside, vulkan_routes](uint64_t stub,
 			const uint64_t *arguments) -> std::optional<uint64_t> {
 			if (const auto routed = vulkan_routes.find(stub); routed != vulkan_routes.end())
 				return graphics_beside(std::string_view(), routed->second, arguments);
 			// A call of a subsystem with a lock of its own runs its usual handler here; the arguments past the four in registers are on the
 			// guest's stack above their home space.
-			if (const auto named = beside_names.find(stub); named != beside_names.end()) {
-				if (named->second == "Sleep" || named->second == "SleepEx" || named->second == "SwitchToThread")
-					return sleep_beside(named->second, arguments);
+			if (const auto named = beside_calls.find(stub); named != beside_calls.end()) {
+				const BesideCall &beside = named->second;
+				using Kind = BesideCall::Kind;
+				if (beside.kind == Kind::sleep)
+					return sleep_beside(beside.name, arguments);
 				// The page record of an address, written where the guest asked; any other case (a short buffer, an address the accounting
 				// does not answer for, a buffer it cannot write) goes the usual way, which reports the error.
-				if (named->second == "VirtualAlloc" || named->second == "VirtualFree" || named->second == "VirtualProtect")
-					return memory.serve_alone(named->second, arguments);
-				if (named->second == "VirtualQuery") {
+				if (beside.kind == Kind::memory)
+					return memory.serve_alone(beside.name, arguments);
+				if (beside.kind == Kind::query) {
 					if (arguments[2] < 48)
 						return std::nullopt;
 					try {
@@ -3747,26 +4264,30 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 					}
 					return 48;
 				}
-				if (named->second == "NtQueryEvent")
+				if (beside.kind == Kind::event)
 					return NativeObjectAPI::query_alone(process, kernel_objects, arguments);
-				if (named->second.starts_with("vk"))
-					return graphics_beside ? graphics_beside(named->second, nullptr, arguments) : std::nullopt;
+				if (beside.kind == Kind::graphics)
+					return graphics_beside ? graphics_beside(beside.name, nullptr, arguments) : std::nullopt;
 				// The window manager's handlers are the desktop's registry; the others are the runtime's.
-				const bool desktop_call = desktop_beside_api(named->second) || gdi_beside_api(named->second);
-				const auto entry = (desktop_call ? desktop_api : api_registry).find(named->second);
+				const bool desktop_call = beside.desktop;
+				const auto *entry = beside.entry.load(std::memory_order_acquire);
+				if (!entry && beside.name.starts_with("gl")) {
+					entry = api_registry.entry(beside.name);
+					beside.entry.store(entry, std::memory_order_release);
+				}
 				if (!entry)
 					return std::nullopt;
-				const uint32_t count = entry->first;
-				std::vector<uint64_t> words(arguments, arguments + 4);
+				const uint32_t count = entry->arguments;
+				std::vector<uint64_t> words(std::max<uint32_t>(count, 4));
+				std::copy_n(arguments, 4, words.begin());
 				if (count > 4) {
-					words.resize(count);
 					if (!process.read_alone(arguments[4] + 40, words.data() + 4, (count - 4) * sizeof(uint64_t)))
 						return std::nullopt;
 				}
 				words.resize(count);
 				// A change of the desktop's state holds its lock, and what it changed is published as the call ends, for the guest's
 				// own answers to read.
-				if (desktop_call && named->second.starts_with("SetWindowLong")) {
+				if (beside.shape.window == DesktopCall::Window::longs) {
 					const int32_t index = int32_t(uint32_t(words[1]));
 					if (index < 0 && index != -21 && index != -12)
 						return std::nullopt;
@@ -3778,7 +4299,7 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 					const bool logged = windows.dc_logged() || windows.drawing_logged();
 					// A peek that needs nothing of the whole desktop leaves the other threads' calls running (see
 					// NativeWindows::peek_shared).
-					if (named->second == "PeekMessageW" && !logged) {
+					if (beside.peeks && !logged) {
 						ApiCall call(process, environment, std::vector<uint64_t>(words));
 						call.alone = true;
 						try {
@@ -3791,19 +4312,24 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 						}
 					}
 					auto handles = logged ? std::nullopt :
-						drawing_objects(named->second, words, std::as_const(desktop_objects), windows.published_screen_dc());
-					const auto window = logged || handles ? std::nullopt : window_call(named->second, words, std::as_const(desktop_objects));
-					if (window)
-						handles = std::vector<uint64_t>{window->window, window->context};
+						drawing_objects(beside.shape, words, std::as_const(desktop_objects), windows.published_screen_dc());
+					const auto window = logged || handles ? std::nullopt : window_call(beside.shape.window, words, std::as_const(desktop_objects));
+					if (window) {
+						handles.emplace();
+						handles->add(window->window);
+						handles->add(window->context);
+					}
 					if (handles) {
-						const DesktopStripes stripes(*handles);
+						const DesktopStripes stripes(handles->list());
 						ApiCall call(process, environment, std::move(words));
 						call.alone = true;
 						try {
-							entry->second(call);
+							entry->handler(call);
 						} catch (...) {
 							return std::nullopt;
 						}
+						if (call.declined())
+							return std::nullopt;
 						// The guest answers reads of the window's data and of its contexts from their records, which show the change before the
 						// call returns.
 						if (window) {
@@ -3822,16 +4348,18 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 					// The contexts' state the guest changed by itself comes in first, as in the turn; deferred releases wait for a stop
 					// of the guest, as for a call answered through its stub.
 					windows.apply_dc_log();
-					windows.screen_dc_use(named->second, words.empty() ? 0 : words[0]);
+					windows.screen_dc_use(beside.name, words.empty() ? 0 : words[0]);
 					window_scope.emplace(windows);
 				}
 				ApiCall call(process, environment, std::move(words));
 				call.alone = true;
 				try {
-					entry->second(call);
+					entry->handler(call);
 				} catch (...) {
 					return std::nullopt;
 				}
+				if (call.declined())
+					return std::nullopt;
 				if (desktop_scope)
 					windows.finish_call();
 				return call.result;
@@ -4143,6 +4671,7 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	register_locale_format_api(api_registry, kernel);
 	register_resource_list_api(api_registry, kernel);
 	register_kernel_calls_api(api_registry, kernel);
+	register_rare_kernel_api(api_registry, kernel);
 	register_credential_api(api_registry, kernel);
 	register_pipe_api(api_registry, kernel);
 	register_mailslot_api(api_registry, kernel);
@@ -4162,6 +4691,9 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	register_media_service(api_registry, kernel);
 	register_media_maker_service(api_registry, kernel);
 	register_canvas_service(api_registry, kernel);
+	api_registry.set_desktop(true);
+	desktop.register_canvas_api(api_registry);
+	api_registry.set_desktop(false);
 	api_registry.set_kernel(true);
 	register_sync_api(api_registry, kernel);
 	register_thread_api(api_registry, kernel);
@@ -4178,7 +4710,10 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 #ifdef RAVEN_OPENGL
 	// OpenGL draws into windows' contexts and surfaces.
 	api_registry.set_desktop(true);
-	if (opengl) opengl->register_api(api_registry, threads);
+	if (opengl) {
+		opengl->set_guest(invoke, [&desktop_api](std::string_view name) { return desktop_api.find(name); });
+		opengl->register_api(api_registry, threads);
+	}
 	api_registry.set_desktop(false);
 #endif
 	windows.register_api(desktop_api);
@@ -4194,26 +4729,35 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	desktop.register_image_api(desktop_api);
 	desktop.register_context_api(desktop_api);
 	desktop.register_placed_images(desktop_api);
+	desktop.register_image_copies(desktop_api);
+	desktop.register_font_files(desktop_api);
 	desktop.register_metafile_api(desktop_api);
 	desktop.register_printer_api(desktop_api);
 	register_spooler_api(desktop_api);
+	register_spooler_lists(desktop_api, hive);
 	desktop.register_metafile_records(desktop_api);
+	desktop.register_buffered_paint(desktop_api);
+	desktop.register_memory_dc(desktop_api);
 	apply_registry_settings(hive);
 	__atomic_store_n(&served_block[theme_state / 8], classic_theme() ? 1 : 2, __ATOMIC_RELEASE);
 	paths.set_package_roots([&hive] { return virtual_package_roots(hive); });
 	register_registry_api(api_registry, kernel, hive);
 	register_registry_tree_api(api_registry, kernel, hive);
 	register_policy_api(api_registry, kernel, hive);
+	register_safer_api(api_registry, kernel);
 	register_object_security_api(api_registry, kernel);
 	register_performance_api(api_registry, kernel);
+	register_web_names_api(api_registry, kernel);
 	register_dns_api(api_registry, kernel);
+	register_performance_provider_api(api_registry, kernel);
+	register_color_profile_api(api_registry, kernel);
+	register_web_folder_api(api_registry);
 	register_network_accounts_api(api_registry, kernel);
 	register_directory_service_api(api_registry, kernel);
 	register_logon_api(api_registry, kernel);
 	register_absent_services_api(api_registry);
-	register_device_tree_api(api_registry);
+	register_device_tree_api(api_registry, hive);
 	register_computer_settings_api(api_registry, kernel);
-	register_image_directory_api(api_registry, kernel);
 	register_shlwapi_settings_api(api_registry);
 	register_shlwapi_path_api(api_registry, kernel);
 	register_service_api(api_registry, kernel, hive);
@@ -4226,6 +4770,11 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	register_ansi_adapters(desktop_api);
 	register_ansi_files(api_registry);
 	register_legacy_file_api(api_registry);
+	if (call_stubs() && !std::getenv("RAVEN_DIRECT_DRAWING"))
+		start_drawing(process, environment, modules, served_pointers.places, served_guest, windows, desktop, desktop_objects, desktop_api);
+	for (auto &[stub, call] : beside_calls)
+		if (!call.name.starts_with("gl"))
+			call.entry = (call.desktop ? desktop_api : api_registry).entry(call.name);
 	std::vector<const PEModule *> attached;
 	attached.reserve(order.size());
 	const auto notify_tls = [&](const PEModule &module, uint64_t reason) {
@@ -4255,6 +4804,8 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	std::set<const PEModule *> pinned;
 	size_t data_serial = 0;
 	std::set<const PEModule *> apart_modules;
+	// The files mapped without being started, as data or by themselves, which leave with their last handle.
+	std::set<const PEModule *> mapped_alone;
 	std::map<const PEModule *, uint64_t> references;
 	for (const auto &[name, module] : modules.all()) {
 		pinned.insert(module.get());
@@ -4440,7 +4991,7 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 				if (item->tls)
 					tls.remove(*item->module);
 				if (item->listed)
-					loader_data.remove(*item->module);
+					{ loader_lists.tell_unloaded(*item->module, invoke); loader_lists.remove(*item->module); }
 				if (item->mapped)
 					{ memory.remove_image(item->module->loaded.base()); process.unmap_image(item->module->loaded.base()); }
 				references.erase(item->module);
@@ -4478,7 +5029,7 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 			} else {
 				const auto system_names = system_library_names();
 				const bool system = std::find(system_names.begin(), system_names.end(), identity) != system_names.end();
-				if ((!system || (has_launch && program_may_replace(identity))) && !activation_contexts().library_folder(identity)) {
+				if (!runtime_brings(identity) && (!system || (has_launch && program_may_replace(identity))) && !activation_contexts().library_folder(identity)) {
 					// One of the other width gives way to what the runtime has of that name.
 					const auto found = paths.find_library(launch->image_path, from_utf8(identity), true, flags);
 					if (found && found->other_width && !as_data) {
@@ -4672,12 +5223,15 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 				item.mapped = true;
 				if (apart_modules.contains(item.module))
 					continue;
-				loader_data.add(*item.module);
+				loader_lists.add(*item.module, item.module == &root ? nullptr : &root, unresolved && item.module == &root);
 				item.listed = true;
 				tls.add(*item.module);
 				item.tls = true;
 			}
 			place_absent_imports(modules, process, memory);
+			for (const auto *module : dynamic_order)
+				if (std::any_of(staged.begin(), staged.end(), [&](const auto &item) { return item.module == module; }))
+					loader_lists.tell_loaded(*module, invoke);
 			attached.reserve(attached.size() + staged.size());
 			for (const auto *module : dynamic_order) {
 				const auto found = std::find_if(staged.begin(), staged.end(), [&](const auto &s) { return s.module == module; });
@@ -4685,8 +5239,10 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 					continue;
 				guest_started = true;
 				// A library only mapped is never told it is attached, nor later that it is detached.
-				if (unresolved && module == &root)
+				if (unresolved && module == &root) {
+					mapped_alone.insert(module);
 					continue;
+				}
 				checked(notify_tls(*module, 1));
 				// Managed code alone has no native entry to start: its entry is the runtime's.
 				if (module->image.entry && !module->image.il_only()) {
@@ -4705,7 +5261,7 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 				}
 				found->attached = true;
 				attached.push_back(module);
-				loader_data.initialized(*module);
+				loader_lists.started(*module);
 			}
 			++references.at(&root);
 			loading = nested;
@@ -4752,25 +5308,31 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 		while (!pending.empty()) {
 			const auto *module = pending.back();
 			pending.pop_back();
-			for (const auto &symbol : module->imports)
-				for (const auto *dependency : modules.resolution_path(symbol))
-					if (reachable.insert(dependency).second)
-						pending.push_back(dependency);
+			for (const auto &[from, dependency] : modules.dependencies(*module))
+				if (reachable.insert(dependency).second)
+					pending.push_back(dependency);
 		}
 		std::vector<const PEModule *> released;
 		loading = true;
 		loading_thread = threads.current_id();
 		for (auto item = attached.rbegin(); item != attached.rend(); ++item)
 			if (!reachable.contains(*item)) {
+				loader_lists.leaving(**item);
 				checked(detach(**item, 0));
 				released.push_back(*item);
 			}
 		std::erase_if(attached, [&](const auto *item) { return !reachable.contains(item); });
+		for (const auto *module : mapped_alone)
+			if (!reachable.contains(module))
+				released.push_back(module);
+		std::erase_if(mapped_alone, [&](const auto *item) { return !reachable.contains(item); });
 		for (const auto *module : released) {
 			kernel.unloads->record(process, allocator, true, module->loaded.base(), module->image.image_size,
 				module->file.empty() ? module->name : module->file.filename().string());
-			tls.remove(*module);
-			loader_data.remove(*module);
+			loader_lists.tell_unloaded(*module, invoke);
+			if (!apart_modules.erase(module))
+				tls.remove(*module);
+			loader_lists.remove(*module);
 			memory.remove_image(module->loaded.base());
 			process.unmap_image(module->loaded.base());
 			references.erase(module);
@@ -4844,16 +5406,12 @@ NativeResult run_native_process(ModuleSet &modules, PEModule &entry,
 	// Only now, as a start forked ahead may have waited through a suspension for its request.
 	calibration->publish(served_block, clock_sample());
 	// Declared last, so the first thing done when the process ends.
-	struct Ending {
-		~Ending()
-		{
-			if (ends_with_process)
-				releasing.store(false, std::memory_order_relaxed);
-		}
-	} ending;
+	const ProcessEnding ending;
 	try {
 		windows.set_call(invoke);
 		desktop.set_call(invoke);
+		if (launch->before_start)
+			launch->before_start();
 		const bool resumed = wait_suspended_process(launch->suspended_fd, kernel_objects, [&] { return !kernel_ptr->early_threads.empty(); });
 		heap.initialize(invoke);
 		for (const auto *module : order) {

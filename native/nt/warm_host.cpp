@@ -5,14 +5,18 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <map>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 #include <dirent.h>
 #include <fcntl.h>
@@ -38,10 +42,15 @@ int listener_channel = -1, request = -1;
 std::vector<Stamp> stamps;
 // In a start forked ahead of its request, where the request's standard streams come from.
 int ready_channel = -1;
+// Where a start tells its host how it ended, and the process that does.
+int told_channel = -1;
+pid_t told_process = -1;
 // What waits for the request's standard streams in a start forked ahead.
 std::vector<std::function<void()>> when_ready;
 // What waits for the process of the start itself.
 std::vector<std::function<void()>> deferred;
+// What a prepared host does once, before it forks the first start.
+std::vector<std::function<void()>> once;
 
 void run_deferred()
 {
@@ -151,8 +160,12 @@ void quiet_streams()
 {
 	const int null = ::open("/dev/null", O_RDWR | O_CLOEXEC);
 	for (int stream = 0; stream <= 2; ++stream)
-		::dup2(null, stream);
-	::close(null);
+		if (null < 0)
+			::close(stream);
+		else
+			::dup2(null, stream);
+	if (null >= 0)
+		::close(null);
 }
 
 int waiting_milliseconds()
@@ -192,6 +205,40 @@ void flush_streams()
 	std::fflush(nullptr);
 }
 
+// The last thing a start on a warm host does as it exits: all it had to write is written, so its client learns how it ended now, while the
+// kernel still takes the memory of the process apart, which lasts longer than a small program runs.
+void tell_result(int status, void *)
+{
+	if (told_channel < 0 || ::getpid() != told_process)
+		return;
+	flush_streams();
+	quiet_streams();
+	const int32_t value = (status & 0xff) << 8;
+	write_all(told_channel, &value, sizeof value);
+	::close(told_channel);
+	told_channel = -1;
+}
+
+// A start served by the host: its client until it knows how the start ended, and the start's end of the news (see tell_result).
+struct Serving {
+	int connection = -1, channel = -1;
+	void answer(int32_t status)
+	{
+		if (connection >= 0) {
+			reply(connection, reply_status, status);
+			::close(connection);
+		}
+		connection = -1;
+		hang_up();
+	}
+	void hang_up()
+	{
+		if (channel >= 0)
+			::close(channel);
+		channel = -1;
+	}
+};
+
 }
 
 void start_warm_host(int argc, char **argv)
@@ -214,6 +261,8 @@ void start_warm_host(int argc, char **argv)
 	::setsid();
 	if (::fork() != 0)
 		::_exit(0);
+	// The first exit handler runs last: what the others write as they end, such as the reports of RAVEN_CYCLES, still reaches the client.
+	::on_exit(tell_result, nullptr);
 	quiet_streams();
 	const int listener = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	socklen_t length = 0;
@@ -300,6 +349,9 @@ void warm_point(const std::function<void()> &detach)
 	if (!preparing)
 		return;
 	preparing = false;
+	// A thread that was joined may still be on its way out of the kernel.
+	for (int looks = 0; looks < 50 && threads() != 1; ++looks)
+		::usleep(100);
 	// Only a process of one thread can be forked whole; one that started others goes on as an ordinary start, and the process that
 	// waited for it answers its client when it ends.
 	if (threads() != 1) {
@@ -326,24 +378,32 @@ void warm_point(const std::function<void()> &detach)
 	}
 	::close(listener_channel);
 	listener_channel = -1;
+	for (const auto &step : std::exchange(once, {}))
+		step();
 	sigset_t children, previous;
 	sigemptyset(&children);
 	sigaddset(&children, SIGCHLD);
 	::sigprocmask(SIG_BLOCK, &children, &previous);
 	const int ended = ::signalfd(-1, &children, SFD_CLOEXEC);
-	std::map<pid_t, int> serving;
+	std::map<pid_t, Serving> serving;
 	// The next start is forked before its request comes: it makes its guest process and waits at warm_ready for the request's standard
-	// streams, so a request finds a start already made. It runs while the host waits, with the host's quiet streams.
-	pid_t spare = -1;
-	int spare_channel = -1;
+	// streams, so a request finds a start already made. It runs while the host waits, with the host's quiet streams. Once starts follow
+	// one another two are kept, as the next request can come before the start behind the last one is made, and more, up to one for each
+	// of four processors, while they come faster than a start is made.
+	struct Spare {
+		pid_t process = -1;
+		int channel = -1;
+	};
+	std::deque<Spare> spares;
+	size_t wanted = 1;
+	std::chrono::steady_clock::time_point asked{};
 	bool stale = false;
 	// The request being given out, which a start forked meanwhile must not keep.
 	int streams[handed_count]{-1, -1, -1, -1}, pending = -1;
-	const auto drop_spare = [&] {
-		if (spare_channel >= 0)
-			::close(spare_channel);
-		spare_channel = -1;
-		spare = -1;
+	const auto drop_spares = [&] {
+		for (const auto &spare : spares)
+			::close(spare.channel);
+		spares.clear();
 	};
 	// Forks the next start; true in it, which goes on with the start.
 	const auto prepare_spare = [&] {
@@ -356,8 +416,11 @@ void warm_point(const std::function<void()> &detach)
 			if (listener >= 0)
 				::close(listener);
 			::close(ended);
-			for (const auto &[process, other] : serving)
-				::close(other);
+			for (const auto &[process, other] : serving) {
+				::close(other.connection);
+				::close(other.channel);
+			}
+			drop_spares();
 			for (const int stream : streams)
 				if (stream >= 0)
 					::close(stream);
@@ -375,27 +438,34 @@ void warm_point(const std::function<void()> &detach)
 			::close(pair[0]);
 			return false;
 		}
-		spare = child;
-		spare_channel = pair[0];
+		spares.push_back({child, pair[0]});
+		return false;
+	};
+	const auto prepare_spares = [&] {
+		for (size_t missing = wanted - std::min(wanted, spares.size()); missing; --missing)
+			if (prepare_spare())
+				return true;
 		return false;
 	};
 	// Gives a request to the start forked for it, with its standard streams.
 	const auto dispatch = [&](int connection) {
-		const bool sent = spare >= 0 && send_streams(spare_channel, streams);
+		const Spare spare = spares.empty() ? Spare{} : spares.front();
+		if (!spares.empty())
+			spares.pop_front();
+		const bool sent = spare.process >= 0 && send_streams(spare.channel, streams);
 		for (int &stream : streams) {
 			::close(stream);
 			stream = -1;
 		}
 		pending = -1;
 		if (!sent) {
-			drop_spare();
+			::close(spare.channel);
 			reply(connection, reply_refused, 0);
 			::close(connection);
 			return;
 		}
-		serving[spare] = connection;
-		reply(connection, reply_process, spare);
-		drop_spare();
+		serving[spare.process] = {connection, spare.channel};
+		reply(connection, reply_process, spare.process);
 	};
 	// The request this process was prepared for goes to the first start; the host itself keeps quiet streams.
 	for (int stream = 0; stream <= 2; ++stream)
@@ -412,27 +482,42 @@ void warm_point(const std::function<void()> &detach)
 	dispatch(pending);
 	if (listener < 0 || ended < 0)
 		::_exit(0);
-	if (prepare_spare())
+	if (prepare_spares())
 		return;
 	for (;;) {
-		pollfd waiting[2]{{ended, POLLIN, 0}, {listener, stale ? short(0) : short(POLLIN), 0}};
-		const int ready_count = ::poll(waiting, 2, serving.empty() ? waiting_milliseconds() : -1);
+		std::vector<pollfd> waiting{{ended, POLLIN, 0}, {listener, stale ? short(0) : short(POLLIN), 0}};
+		for (const auto &[process, start] : serving)
+			waiting.push_back({start.channel, POLLIN, 0});
+		const int ready_count = ::poll(waiting.data(), waiting.size(), serving.empty() ? waiting_milliseconds() : -1);
 		if (ready_count == 0 || (stale && serving.empty()))
 			::_exit(0);
 		if (ready_count < 0)
 			continue;
+		size_t place = 2;
+		for (auto &[process, start] : serving) {
+			if (!waiting[place++].revents)
+				continue;
+			int32_t status = 0;
+			if (::recv(start.channel, &status, sizeof status, MSG_DONTWAIT) == ssize_t(sizeof status))
+				start.answer(status);
+			else
+				// It ended without a word: how is for the kernel to say.
+				start.hang_up();
+		}
 		if (waiting[0].revents & POLLIN) {
 			signalfd_siginfo information{};
 			[[maybe_unused]] const auto got = ::read(ended, &information, sizeof information);
 			int status = 0;
 			for (pid_t process; (process = ::waitpid(-1, &status, WNOHANG)) > 0;) {
 				if (const auto found = serving.find(process); found != serving.end()) {
-					reply(found->second, reply_status, status);
-					::close(found->second);
+					found->second.answer(status);
 					serving.erase(found);
-				} else if (process == spare)
+				} else if (const auto lost = std::find_if(spares.begin(), spares.end(), [process](const Spare &spare) { return spare.process == process; });
+					lost != spares.end()) {
 					// A start that ended before its request: the next request has one forked for it.
-					drop_spare();
+					::close(lost->channel);
+					spares.erase(lost);
+				}
 			}
 			if (stale && serving.empty())
 				::_exit(0);
@@ -457,17 +542,20 @@ void warm_point(const std::function<void()> &detach)
 			reply(connection, reply_refused, 0);
 			::close(connection);
 			stale = true;
-			drop_spare();
+			drop_spares();
 			::close(listener);
 			listener = -1;
 			if (serving.empty())
 				::_exit(0);
 			continue;
 		}
-		if (spare < 0 && prepare_spare())
+		if (spares.empty() && prepare_spare())
 			return;
 		dispatch(connection);
-		if (prepare_spare())
+		const auto now = std::chrono::steady_clock::now();
+		const size_t most = std::clamp<size_t>(std::thread::hardware_concurrency(), 2, 4);
+		wanted = now - std::exchange(asked, now) < std::chrono::milliseconds(30) ? std::min(std::max<size_t>(wanted, 2) + 1, most) : 2;
+		if (prepare_spares())
 			return;
 	}
 }
@@ -478,12 +566,12 @@ bool warm_ready()
 		return false;
 	int streams[handed_count];
 	const bool taken = receive_streams(ready_channel, streams);
-	::close(ready_channel);
-	ready_channel = -1;
+	told_channel = std::exchange(ready_channel, -1);
 	// The host ended without a request for this start: nothing ran in it yet.
 	if (!taken)
 		::_exit(0);
 	put_streams(streams);
+	told_process = ::getpid();
 	auto work = std::move(when_ready);
 	when_ready.clear();
 	for (const auto &step : work)
@@ -510,6 +598,22 @@ void warm_defer(std::function<void()> work)
 		deferred.push_back(std::move(work));
 	else
 		work();
+}
+
+void warm_alone()
+{
+	if (!preparing)
+		return;
+	preparing = false;
+	::close(listener_channel);
+	listener_channel = -1;
+	run_deferred();
+}
+
+void warm_once(std::function<void()> work)
+{
+	if (preparing)
+		once.push_back(std::move(work));
 }
 
 void warm_settle()

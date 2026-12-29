@@ -10,8 +10,10 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstdio>
+#include <fcntl.h>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -25,6 +27,17 @@ namespace {
 // out of a grant and /home names the same folders as /var/home.
 std::filesystem::path real(const std::filesystem::path &host)
 {
+	// Most requests name what exists, or a new name in a folder that does: the C library follows those links in one walk.
+	const auto followed = [](const std::filesystem::path &path) {
+		const std::unique_ptr<char, decltype(&std::free)> found(::realpath(path.c_str(), nullptr), &std::free);
+		return found ? std::filesystem::path(found.get()) : std::filesystem::path();
+	};
+	if (auto whole = followed(host); !whole.empty())
+		return whole;
+	const bool missing = errno == ENOENT;
+	if (const auto name = host.filename(); missing && host.has_parent_path() && !name.empty() && name != "." && name != "..")
+		if (const auto folder = followed(host.parent_path()); !folder.empty())
+			return folder / name;
 	std::error_code error;
 	auto result = std::filesystem::weakly_canonical(host, error);
 	return error ? host.lexically_normal() : result;
@@ -91,6 +104,7 @@ void Sandbox::refresh() const
 	exposed.clear();
 	handlers.clear();
 	schemes.clear();
+	bridge_names.clear();
 	printer_lines.clear();
 	serial_lines.clear();
 	network_allowed = true;
@@ -121,6 +135,10 @@ void Sandbox::refresh() const
 				character = char(std::tolower(static_cast<unsigned char>(character)));
 			schemes.push_back(value);
 		}
+		// A bridge's name also names its manifest: letters, digits, ".", "_" and "-".
+		else if (word == "bridge" && !value.empty() &&
+			value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == value.npos)
+			bridge_names.push_back(value);
 		else if (word == "serial") {
 			const auto tab = value.find('\t');
 			if (tab != value.npos && tab && tab + 1 < value.size() && value[tab + 1] == '/')
@@ -165,6 +183,16 @@ std::vector<std::string> Sandbox::links() const
 	refresh();
 	std::lock_guard guard(configuration_lock());
 	return schemes;
+}
+
+std::string Sandbox::bridge(std::u16string_view pipe) const
+{
+	refresh();
+	std::lock_guard guard(configuration_lock());
+	for (const auto &name : bridge_names)
+		if (equal_fold(from_utf8(name), pipe))
+			return name;
+	return {};
 }
 
 std::string Sandbox::serial_device(std::u16string_view port) const
@@ -379,7 +407,22 @@ void Sandbox::allow_system_reading()
 
 bool Sandbox::record(const std::filesystem::path &host, bool write, std::u16string_view owner)
 {
-	if (!trusted_program || directory.empty() || !host.is_absolute())
+	return trusted_program && append(host, write, owner);
+}
+
+void Sandbox::hand_over(const std::filesystem::path &file)
+{
+	std::error_code error;
+	if (!program.empty() && std::filesystem::is_regular_file(file, error) && !within(real(file), real(directory)) && access(file) != Access::write)
+		append(file, true, program);
+	grant(file, true);
+}
+
+bool Sandbox::append(const std::filesystem::path &host, bool write, std::u16string_view owner)
+{
+	// Each grant is a line, with a tab after the program: a name that holds either would write lines of its own.
+	if (directory.empty() || !host.is_absolute() || real(host).string().find_first_of("\r\n") != std::string::npos ||
+		owner.find_first_of(u"\t\r\n") != owner.npos)
 		return false;
 	{
 		std::lock_guard guard(configuration_lock());
@@ -441,16 +484,19 @@ Sandbox::Access Sandbox::access(const std::filesystem::path &host) const
 	if (trusted_program)
 		return Access::write;
 	const auto path = real(host);
+	refresh();
+	std::lock_guard guard(configuration_lock());
 	Access result = Access::none;
-	for (const auto &grant : grants()) {
-		if (within(path, grant.host)) {
-			if (grant.write)
-				return Access::write;
-			result = Access::read;
-		} else if (result == Access::none && within(grant.host, path)) {
-			result = Access::traverse;
+	for (const std::vector<Grant> *kind : std::initializer_list<const std::vector<Grant> *>{&session, &configured, &system})
+		for (const auto &grant : *kind) {
+			if (within(path, grant.host)) {
+				if (grant.write)
+					return Access::write;
+				result = Access::read;
+			} else if (result == Access::none && within(grant.host, path)) {
+				result = Access::traverse;
+			}
 		}
-	}
 	return result;
 }
 
@@ -474,13 +520,26 @@ void Sandbox::refuse(const std::filesystem::path &host, std::string_view operati
 	// The log keeps the latest refusals: past a megabyte it starts again.
 	if (std::filesystem::file_size(log_file, error) > (1u << 20) && !error)
 		std::filesystem::remove(log_file, error);
-	std::ofstream output(log_file, std::ios::app);
+	// The broker writes here from outside the confinement, and the program can write the prefix: a link it put at this name must not lead
+	// the line to another file.
+	const int descriptor = ::open(log_file.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0666);
+	if (descriptor < 0)
+		return;
+	struct stat status{};
+	if (::fstat(descriptor, &status) || !S_ISREG(status.st_mode) || status.st_nlink != 1) {
+		::close(descriptor);
+		return;
+	}
 	char stamp[32];
 	const auto now = std::time(nullptr);
 	std::tm parts{};
 	::localtime_r(&now, &parts);
 	std::strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &parts);
-	output << stamp << '\t' << (program.empty() ? "-" : to_utf8(program)) << '\t' << operation << '\t' << host.string() << '\n';
+	std::string line = std::string(stamp) + '\t' + (program.empty() ? "-" : to_utf8(program)) + '\t' + std::string(operation) + '\t' + host.string();
+	std::replace_if(line.begin(), line.end(), [](unsigned char letter) { return letter == '\n' || letter == '\r'; }, '?');
+	line += '\n';
+	[[maybe_unused]] const auto written = ::write(descriptor, line.data(), line.size());
+	::close(descriptor);
 }
 
 bool Sandbox::compose_mail(std::string_view address, const std::vector<std::string> &files) const

@@ -17,6 +17,8 @@ static const VkExtensionProperties own_device[] = {
 	{"VK_KHR_swapchain", 70},
 };
 
+#define WIN32_MEMORY "VK_KHR_external_memory_win32"
+
 // Device extensions that present through the driver's own swap chains, which the program's never are.
 static const char *const presenting[] = {
 	"VK_KHR_swapchain", "VK_KHR_swapchain_mutable_format", "VK_EXT_swapchain_maintenance1", "VK_KHR_swapchain_maintenance1",
@@ -112,7 +114,7 @@ static VkExtensionProperties *driver_extensions(struct enumerate_record *r, uint
 	return all;
 }
 
-// The driver's extensions but the dropped ones, then the library's own: the count alone, or as many as fit, VK_INCOMPLETE when some
+// The driver's extensions but the dropped and the unknown ones, then the library's own: the count alone, or as many as fit, VK_INCOMPLETE when some
 // did not. A layer's list is the driver's as it is.
 static void answer(struct enumerate_record *r, int (*dropped)(const char *), const VkExtensionProperties *own, uint32_t own_count)
 {
@@ -125,7 +127,10 @@ static void answer(struct enumerate_record *r, int (*dropped)(const char *), con
 	if (!all)
 		return;
 	for (uint32_t index = 0; index < count; ++index)
-		if (!dropped(all[index].extensionName))
+		if (!strcmp(all[index].extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME))
+			// Windows programs share memory by handles (vulkan_inprocess_sharing.c).
+			all[total++] = (VkExtensionProperties){WIN32_MEMORY, 1};
+		else if (!dropped(all[index].extensionName) && listed(known_extensions, known_extension_count, all[index].extensionName))
 			all[total++] = all[index];
 	memcpy(all + total, own, own_count * sizeof *own);
 	total += own_count;
@@ -340,7 +345,7 @@ static uint64_t linux_create_device(void *record)
 		int kept = !device_dropped(name);
 		for (uint32_t offer = 0; offer < offered_count && !kept && !strcmp(name, VK_KHR_SWAPCHAIN_EXTENSION_NAME); ++offer)
 			kept = !strcmp(offered[offer].extensionName, name);
-		if (kept)
+		if (kept && strcmp(name, WIN32_MEMORY))
 			names[count++] = name;
 	}
 	for (size_t index = 0; index < COUNT(sharing); ++index) {

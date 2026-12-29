@@ -20,8 +20,9 @@ class SharedPixels;
 
 // The window handles of this process carry a tag of their own, so no two processes of the host hand out the same one.
 uint64_t window_handle_base();
-// Owner side: the window exists with this client size, or no longer exists.
-void publish_window(uint64_t window, uint32_t width, uint32_t height);
+struct ForeignWindowTraits;
+// Owner side: the window exists with this client size, and with these traits when they are given, or no longer exists.
+void publish_window(uint64_t window, uint32_t width, uint32_t height, const ForeignWindowTraits *traits = nullptr);
 void withdraw_window(uint64_t window);
 // Drawing side: the client size of a window another live process of the prefix owns.
 std::optional<std::pair<uint32_t, uint32_t>> foreign_window_size(uint64_t window);
@@ -56,9 +57,12 @@ std::vector<std::pair<uint64_t, uint32_t>> foreign_messages_waiting(const std::f
 // process a message of its own before it answers.
 std::optional<uint64_t> send_foreign_message(uint64_t window, uint32_t message, uint64_t wparam, uint64_t lparam, const std::vector<uint8_t> &data,
 	std::chrono::milliseconds timeout, const std::function<void()> &meanwhile = {});
-// Owner side: answers every message sent to a window `owned` accepts with what `use` returns.
+// The same without waiting for an answer (SendNotifyMessage); false when no other process has the window.
+bool notify_foreign_message(uint64_t window, uint32_t message, uint64_t wparam, uint64_t lparam);
+// Owner side: answers every message sent to a window `owned` accepts with what `use` returns; its last argument tells whether the sender
+// waits for the answer.
 void take_foreign_sends(const std::function<bool(uint64_t)> &owned,
-	const std::function<uint64_t(uint64_t, uint32_t, uint64_t, uint64_t, const std::vector<uint8_t> &)> &use);
+	const std::function<uint64_t(uint64_t, uint32_t, uint64_t, uint64_t, const std::vector<uint8_t> &, bool)> &use);
 
 // Pixels of a window shared between the process that draws them and the owner: a header page, then 32-bit rows top down.
 class ForeignSurface {

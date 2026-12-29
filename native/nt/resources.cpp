@@ -12,13 +12,22 @@ NativeResources::NativeResources(NativeProcess &process, NativeEnvironment &envi
 	const ModuleSet &modules, const PEModule &entry)
 	: process(process), environment(environment), modules(modules), entry(entry) {}
 
+std::optional<std::span<const uint8_t>> NativeResources::component_file(std::string_view library) const
+{
+	const auto found = modules.all().find(std::string(library));
+	if (found == modules.all().end())
+		return std::nullopt;
+	const auto &image = modules.resource_image(*found->second);
+	return &image == found->second.get() ? std::nullopt : std::optional<std::span<const uint8_t>>(image.bytes);
+}
+
 const PEModule *NativeResources::module(uint64_t handle)
 {
 	if (!handle)
 		return &entry;
 	for (const auto &[name, image] : modules.all())
 		if (image->loaded.base() == handle)
-			return image.get();
+			return &modules.resource_image(*image);
 	environment.set_last_error(6);
 	return nullptr;
 }
@@ -68,8 +77,17 @@ const NativeResources::Parsed &NativeResources::parse(const PEModule &image) con
 			return cached;
 		}
 	}
-	// Read the live image, including guest changes, through the existing permission boundary.
-	const auto bytes = process.read_memory(image.loaded.base() + directory.address, directory.size);
+	// Read the live image, including guest changes, through the existing permission boundary: in place where the guest cannot change it
+	// meanwhile, as the icons of a program take megabytes of it.
+	std::vector<uint8_t> copied;
+	std::span<const uint8_t> bytes;
+	if (uint64_t(directory.address) + directory.size <= live.size() && image.loaded.lent().empty() &&
+		process.has_protection(image.loaded.base() + directory.address, directory.size, PROT_READ)) {
+		bytes = std::span<const uint8_t>(live).subspan(directory.address, directory.size);
+	} else {
+		copied = process.read_memory(image.loaded.base() + directory.address, directory.size);
+		bytes = copied;
+	}
 	cached = {};
 	std::vector<std::pair<size_t, size_t>> read;
 	cached.resources = read_resources(directory, bytes, image.image.image_size, &read);

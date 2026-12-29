@@ -5,7 +5,7 @@
 // The record the runtime hands raven_vulkan_inprocess in the guest's Vulkan library (vulkan_inprocess.c) through unix_call: the
 // guest's Linux side and the runtime's doors, and back the commands' names and Windows entries, both arrays of `count` addresses in the
 // guest.
-#define RAVEN_VULKAN_INPROCESS_VERSION 6
+#define RAVEN_VULKAN_INPROCESS_VERSION 8
 #define RAVEN_VULKAN_INPROCESS_LIBRARY "raven-vulkan-linux.so"
 
 // The doors: private exports of the runtime's vulkan-1.dll the library calls from Windows code for what only the runtime knows, as a
@@ -15,14 +15,19 @@
 #define RAVEN_VULKAN_DOOR_PRESENT 2
 #define RAVEN_VULKAN_DOOR_RETIRE 3
 #define RAVEN_VULKAN_DOOR_SHOWN 4
-#define RAVEN_VULKAN_DOOR_DMABUF_CAPS 5
-#define RAVEN_VULKAN_DOORS 6
+#define RAVEN_VULKAN_DOOR_SHARE 5
+#define RAVEN_VULKAN_DOOR_OPEN 6
+#define RAVEN_VULKAN_DOOR_FORGET 7
+#define RAVEN_VULKAN_DOOR_RGBA 8
+#define RAVEN_VULKAN_DOOR_DMABUF_CAPS 9
+#define RAVEN_VULKAN_DOORS 10
 #define RAVEN_VULKAN_DOOR_NAMES \
 	{"raven_vulkan_extent", "raven_vulkan_swapchain", "raven_vulkan_present", "raven_vulkan_retire", "raven_vulkan_shown", \
-	 "raven_vulkan_dmabuf_caps"}
+		"raven_vulkan_share", "raven_vulkan_open", "raven_vulkan_forget", "raven_vulkan_rgba", \
+		"raven_vulkan_dmabuf_caps"}
 
 // A swap chain the program made, as raven_vulkan_swapchain(&record) hands it to the runtime, which answers a number for it or 0. The
-// images are 2D, one level and one layer, optimally tiled and exclusive to a queue family; each has memory of its own, whose opaque file
+// images are 2D, one level and one layer, optimally tiled unless `linear` and exclusive to a queue family; each has memory of its own, whose opaque file
 // descriptor in the guest the runtime takes as the door is called.
 // raven_vulkan_present(number, image, sync_fd) shows an image the program presented, after the work a sync file the guest has open
 // stands for, or at once for -1; it answers a VkResult. It returns before the runtime is done with that image, which the guest takes
@@ -64,6 +69,9 @@ struct raven_vulkan_swapchain {
 	uint32_t fourcc;
 	uint32_t plane_count;
 	uint64_t modifier;
+	// Whether the images are linear and enough of them that the window's screen can read them from their memory while the program draws the
+	// next ones: those of a device that is the processor, for a program that does not wait for the display.
+	uint32_t linear;
 	// Written by the runtime as it takes the swap chain: the guest's addresses of the swap chain's present queue and of the bell that
 	// wakes the runtime's presenting thread, both in memory the runtime shares with the guest; 0 for none, when the library presents
 	// through the door.
@@ -90,6 +98,16 @@ struct raven_vulkan_ring {
 		uint32_t image;
 		int32_t fd;
 	} entries[RAVEN_VULKAN_RING_ENTRIES];
+};
+
+// Memory the program shares by Windows handles. raven_vulkan_share(&record) has the runtime keep a resource for the memory a descriptor of
+// the guest is for, or takes the one `number` names, and writes its number and a handle of the asked type for it; raven_vulkan_open(&record)
+// finds the resource of a handle and gives the guest a new descriptor of its memory. Both answer a VkResult, and each number they first
+// give is kept until raven_vulkan_forget(number).
+struct raven_vulkan_share {
+	int32_t process, fd;
+	uint32_t type, number;
+	uint64_t handle;
 };
 
 struct raven_vulkan_inprocess {

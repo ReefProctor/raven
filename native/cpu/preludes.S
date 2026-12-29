@@ -16,20 +16,16 @@
 	.global raven_prelude_tick, raven_prelude_tick_end
 raven_prelude_tick:
 	lea r10, [rip + 0]
-1:	mov edx, dword ptr ds:0x7ffe0324
-	mov eax, dword ptr ds:0x7ffe0320
-	cmp edx, dword ptr ds:0x7ffe0328
-	jne 1b
-	shl rdx, 0x20
-	or rax, rdx
+	/* The runtime writes the low word and the high one next to it at once (store_system_time). */
+	mov rax, qword ptr ds:0x7ffe0320
 	ret
 .Ltick_slow:
 	.byte 0xe9
 	.long 0
 raven_prelude_tick_end:
 
-/* mov r10,[pointer]; test r10,r10; jz slow; test rcx,rcx; jnz slow; xor eax,eax; mov r11d,1; lock cmpxchg [r10+state],r11d; jne slow;
- * mov rax,[r10+context]; test rax,rax; jz undo; ret; undo: mov dword [r10+state],0; slow: jmp breakpoint */
+/* The state word holds the published context below its state, so taking it says which context was taken: another may be published
+ * meanwhile. It is taken free (state 0) and becomes 1. */
 	.global raven_prelude_screen_get_dc, raven_prelude_screen_get_dc_end
 raven_prelude_screen_get_dc:
 	mov r10, qword ptr [rip + 0]
@@ -37,23 +33,24 @@ raven_prelude_screen_get_dc:
 	je .Lscreen_get_dc_slow
 	test rcx, rcx
 	jne .Lscreen_get_dc_slow
-	xor eax, eax
-	mov r11d, 0x1
-	lock cmpxchg dword ptr [r10 + 0x608], r11d
-	jne .Lscreen_get_dc_slow
-	mov rax, qword ptr [r10 + 0x600]
+	mov rax, qword ptr [r10 + 0x608]
 	test rax, rax
-	je .Lscreen_get_dc_31
+	je .Lscreen_get_dc_slow
+	mov r11, rax
+	shr r11, 32
+	jne .Lscreen_get_dc_slow
+	movabs r11, 0x100000000
+	or r11, rax
+	lock cmpxchg qword ptr [r10 + 0x608], r11
+	jne .Lscreen_get_dc_slow
 	ret
-.Lscreen_get_dc_31:
-	mov dword ptr [r10 + 0x608], 0x0
 .Lscreen_get_dc_slow:
 	.byte 0xe9
 	.long 0
 raven_prelude_screen_get_dc_end:
 
-/* mov r10,[pointer]; test r10,r10; jz slow; test rcx,rcx; jnz slow; test rdx,rdx; jz slow; cmp rdx,[r10+context]; jne slow; mov eax,1;
- * xor r11d,r11d; lock cmpxchg [r10+state],r11d; jne slow; ret; slow: jmp breakpoint */
+/* mov r10,[pointer]; test r10,r10; jz slow; test rcx,rcx; jnz slow; test rdx,rdx; jz slow; cmp rdx,[r10+context]; jne slow;
+ * the state word from the context taken (1 above it) to the context free; jne slow; mov eax,1; ret; slow: jmp breakpoint */
 	.global raven_prelude_screen_release_dc, raven_prelude_screen_release_dc_end
 raven_prelude_screen_release_dc:
 	mov r10, qword ptr [rip + 0]
@@ -65,10 +62,11 @@ raven_prelude_screen_release_dc:
 	je .Lscreen_release_dc_slow
 	cmp rdx, qword ptr [r10 + 0x600]
 	jne .Lscreen_release_dc_slow
-	mov eax, 0x1
-	xor r11d, r11d
-	lock cmpxchg dword ptr [r10 + 0x608], r11d
+	movabs rax, 0x100000000
+	or rax, rdx
+	lock cmpxchg qword ptr [r10 + 0x608], rdx
 	jne .Lscreen_release_dc_slow
+	mov eax, 0x1
 	ret
 .Lscreen_release_dc_slow:
 	.byte 0xe9
@@ -671,8 +669,22 @@ raven_prelude_window_child_end:
 	.global raven_prelude_window_dpi, raven_prelude_window_dpi_end
 raven_prelude_window_dpi:
 	mov r10, qword ptr [rip + 0]
+	test r10, r10
+	je .Lwindow_dpi_slow
+	mov r11, qword ptr [r10 + 0x700]
+	test r11, r11
+	je .Lwindow_dpi_slow
+	test rcx, rcx
+	je .Lwindow_dpi_slow
+	mov eax, ecx
+	and eax, 0x1ff
+	shl eax, 0x8
+	add r11, rax
+	cmp rcx, qword ptr [r11]
+	jne .Lwindow_dpi_slow
 	mov eax, 0x60
 	ret
+.Lwindow_dpi_slow:
 	.byte 0xe9
 	.long 0
 raven_prelude_window_dpi_end:
@@ -828,7 +840,7 @@ raven_prelude_menu_id:
 	cmp rcx, qword ptr [rax]
 	jne .Lmenu_id_slow
 	cmp edx, dword ptr [rax + 0xc]
-	jae .Lmenu_id_50
+	jae .Lmenu_id_slow
 	mov r10d, dword ptr [rax + 0x8]
 	add r10, r11
 	mov eax, edx
@@ -886,9 +898,7 @@ raven_prelude_menu_state:
 	je .Lmenu_state_c1
 	mov r10, rax
 .Lmenu_state_7e:
-	mov eax, dword ptr [r10]
-	and eax, 0x964
-	or eax, dword ptr [r10 + 0x4]
+	mov eax, dword ptr [r10 + 0x1c]
 	cmp qword ptr [r10 + 0x10], 0x0
 	je .Lmenu_state_c0
 	mov r9, qword ptr [r10 + 0x10]
@@ -922,47 +932,35 @@ raven_prelude_menu_state:
 	mov r10d, dword ptr [rax + 0x8]
 	add r10, r11
 	mov eax, dword ptr [rax + 0xc]
-	push r10
-	push rax
-.Lmenu_state_f4:
+.Lmenu_state_item:
 	test eax, eax
-	je .Lmenu_state_115
-	cmp qword ptr [r10 + 0x10], 0x0
-	jne .Lmenu_state_10d
+	je .Lmenu_state_none
 	cmp edx, dword ptr [r10 + 0x8]
-	jne .Lmenu_state_10d
-	mov rax, r10
-	add rsp, 0x10
-	ret
-.Lmenu_state_10d:
-	add r10, 0x20
-	dec eax
-	jmp .Lmenu_state_f4
-.Lmenu_state_115:
-	pop rax
-	pop r10
-.Lmenu_state_118:
-	test eax, eax
-	je .Lmenu_state_13d
+	je .Lmenu_state_match
 	mov rcx, qword ptr [r10 + 0x10]
 	test rcx, rcx
-	je .Lmenu_state_135
+	je .Lmenu_state_next
 	push r10
 	push rax
 	call .Lmenu_state_c7
 	test rax, rax
-	jne .Lmenu_state_140
+	jne .Lmenu_state_inner
 	pop rax
 	pop r10
-.Lmenu_state_135:
+.Lmenu_state_next:
 	add r10, 0x20
 	dec eax
-	jmp .Lmenu_state_118
-.Lmenu_state_13d:
-	xor eax, eax
+	jmp .Lmenu_state_item
+.Lmenu_state_match:
+	cmp qword ptr [r10 + 0x10], 0x0
+	jne .Lmenu_state_145
+	mov rax, r10
 	ret
-.Lmenu_state_140:
+.Lmenu_state_inner:
 	add rsp, 0x10
+	ret
+.Lmenu_state_none:
+	xor eax, eax
 	ret
 .Lmenu_state_145:
 	mov rcx, qword ptr [rbp - 0x8]
@@ -995,7 +993,7 @@ raven_prelude_menu_string:
 	cmp rcx, qword ptr [rax]
 	jne .Lmenu_string_slow
 	cmp edx, dword ptr [rax + 0xc]
-	jae .Lmenu_string_c2
+	jae .Lmenu_string_slow
 	mov r10d, dword ptr [rax + 0x8]
 	add r10, r11
 	mov eax, edx
@@ -1013,7 +1011,7 @@ raven_prelude_menu_string:
 	mov rsp, rbp
 	pop rbp
 	test rax, rax
-	je .Lmenu_string_c2
+	je .Lmenu_string_slow
 	mov r10, rax
 .Lmenu_string_88:
 	mov eax, dword ptr [r10 + 0xc]
@@ -1038,9 +1036,6 @@ raven_prelude_menu_string:
 	mov word ptr [r8 + rcx * 2], 0x0
 .Lmenu_string_c1:
 	ret
-.Lmenu_string_c2:
-	xor eax, eax
-	ret
 .Lmenu_string_c5:
 	mov rax, rbp
 	sub rax, rsp
@@ -1055,47 +1050,35 @@ raven_prelude_menu_string:
 	mov r10d, dword ptr [rax + 0x8]
 	add r10, r11
 	mov eax, dword ptr [rax + 0xc]
-	push r10
-	push rax
-.Lmenu_string_f2:
+.Lmenu_string_item:
 	test eax, eax
-	je .Lmenu_string_113
-	cmp qword ptr [r10 + 0x10], 0x0
-	jne .Lmenu_string_10b
+	je .Lmenu_string_none
 	cmp edx, dword ptr [r10 + 0x8]
-	jne .Lmenu_string_10b
-	mov rax, r10
-	add rsp, 0x10
-	ret
-.Lmenu_string_10b:
-	add r10, 0x20
-	dec eax
-	jmp .Lmenu_string_f2
-.Lmenu_string_113:
-	pop rax
-	pop r10
-.Lmenu_string_116:
-	test eax, eax
-	je .Lmenu_string_13b
+	je .Lmenu_string_match
 	mov rcx, qword ptr [r10 + 0x10]
 	test rcx, rcx
-	je .Lmenu_string_133
+	je .Lmenu_string_next
 	push r10
 	push rax
 	call .Lmenu_string_c5
 	test rax, rax
-	jne .Lmenu_string_13e
+	jne .Lmenu_string_inner
 	pop rax
 	pop r10
-.Lmenu_string_133:
+.Lmenu_string_next:
 	add r10, 0x20
 	dec eax
-	jmp .Lmenu_string_116
-.Lmenu_string_13b:
-	xor eax, eax
+	jmp .Lmenu_string_item
+.Lmenu_string_match:
+	cmp qword ptr [r10 + 0x10], 0x0
+	jne .Lmenu_string_143
+	mov rax, r10
 	ret
-.Lmenu_string_13e:
+.Lmenu_string_inner:
 	add rsp, 0x10
+	ret
+.Lmenu_string_none:
+	xor eax, eax
 	ret
 .Lmenu_string_143:
 	mov rcx, qword ptr [rbp - 0x8]
@@ -1221,6 +1204,60 @@ raven_prelude_set_rect:
 	.byte 0xe9
 	.long 0
 raven_prelude_set_rect_end:
+
+	.global raven_prelude_counter_frequency, raven_prelude_counter_frequency_end
+raven_prelude_counter_frequency:
+	mov r10, qword ptr [rip + 0]
+	test rcx, rcx
+	je .Lcounter_frequency_slow
+	mov qword ptr [rcx], 10000000
+	mov eax, 0x1
+	ret
+.Lcounter_frequency_slow:
+	.byte 0xe9
+	.long 0
+raven_prelude_counter_frequency_end:
+
+/* FindNextFileW from the entries the runtime laid out for the search (guest_listings.h): the thread's block holds the table's address, the
+ * handle picks a row, and a locked addition to the row's state takes an entry, unless they are used up. WIN32_FIND_DATAW is 592 bytes. */
+	.global raven_prelude_next_file, raven_prelude_next_file_end
+raven_prelude_next_file:
+	mov r10, qword ptr [rip + 0]
+	mov r11, qword ptr gs:[0x1ff0]
+	test r11, r11
+	je .Lnext_file_slow
+	mov r11, qword ptr [r11 + 0xc0]
+	test r11, r11
+	je .Lnext_file_slow
+	mov eax, ecx
+	shr eax, 2
+	and eax, 63
+	shl eax, 5
+	add r11, rax
+	cmp qword ptr [r11], rcx
+	jne .Lnext_file_slow
+	mov eax, 1
+	lock xadd qword ptr [r11 + 0x10], rax
+	mov r8, rax
+	shr r8, 32
+	cmp eax, r8d
+	jae .Lnext_file_slow
+	mov eax, eax
+	imul rax, rax, 592
+	add rax, qword ptr [r11 + 0x8]
+	mov ecx, 576
+.Lnext_file_copy:
+	movups xmm0, xmmword ptr [rax + rcx]
+	movups xmmword ptr [rdx + rcx], xmm0
+	sub ecx, 16
+	jns .Lnext_file_copy
+	lock inc qword ptr [r11 + 0x18]
+	mov eax, 1
+	ret
+.Lnext_file_slow:
+	.byte 0xe9
+	.long 0
+raven_prelude_next_file_end:
 
 	.global raven_prelude_intersect_rect, raven_prelude_intersect_rect_end
 raven_prelude_intersect_rect:
@@ -1356,6 +1393,14 @@ raven_prelude_own_thread_send:
 	mov rdi, qword ptr [rsi + 0x10]
 	test rdi, rdi
 	je .Lown_thread_send_moved
+	/* A procedure runs in the scaling context of its window: another one is changed to by the runtime. */
+	push rbx
+	mov ebx, dword ptr gs:0x940
+	test ebx, ebx
+	cmovz ebx, dword ptr [r10 + 0x760]
+	cmp ebx, dword ptr [rsi + 0xe8]
+	pop rbx
+	jne .Lown_thread_send_moved
 	cmp rax, qword ptr [r10 + 0x7b0]
 	jne .Lown_thread_send_busy
 	mov r11, rdi
@@ -2214,9 +2259,25 @@ raven_prelude_monitor_end:
 
 	.global raven_prelude_window_dpi_context, raven_prelude_window_dpi_context_end
 raven_prelude_window_dpi_context:
-	lea r11, [rip + 0]
-	mov rax, 0xfffffffffffffffe
+	mov r10, qword ptr [rip + 0]
+	test r10, r10
+	je .Lwindow_dpi_context_slow
+	mov r11, qword ptr [r10 + 0x700]
+	test r11, r11
+	je .Lwindow_dpi_context_slow
+	test rcx, rcx
+	je .Lwindow_dpi_context_slow
+	mov eax, ecx
+	and eax, 0x1ff
+	shl eax, 0x8
+	add r11, rax
+	cmp rcx, qword ptr [r11]
+	jne .Lwindow_dpi_context_slow
+	mov eax, dword ptr [r11 + 0xe8]
+	test eax, eax
+	je .Lwindow_dpi_context_slow
 	ret
+.Lwindow_dpi_context_slow:
 	.byte 0xe9
 	.long 0
 raven_prelude_window_dpi_context_end:
@@ -2293,16 +2354,40 @@ raven_prelude_dpi_set:
 	mov r10, qword ptr [rip + 0]
 	test r10, r10
 	je .Ldpi_set_slow
+	mov r9d, dword ptr [r10 + 0x760]
+	test r9d, r9d
+	je .Ldpi_set_slow
+	bts r9d, 31
 	lea rax, [rcx + 0x5]
 	cmp rax, 0x4
-	ja .Ldpi_set_slow
-	mov rax, rcx
-	xchg qword ptr [r10 + 0x760], rax
-	test rax, rax
-	jne .Ldpi_set_2c
-	mov rax, 0xffffffffffffffff
-.Ldpi_set_2c:
+	ja .Ldpi_set_number
+	lea r8, [rip + .Ldpi_set_named]
+	mov ecx, dword ptr [r8 + rax * 4]
+	jmp .Ldpi_set_store
+.Ldpi_set_number:
+	cmp rcx, 0x12
+	je .Ldpi_set_store
+	cmp rcx, 0x22
+	je .Ldpi_set_store
+	cmp rcx, 0x6010
+	je .Ldpi_set_store
+	cmp rcx, 0x6011
+	je .Ldpi_set_store
+	cmp rcx, 0x40006010
+	je .Ldpi_set_store
+	/* The mark of the process's own context: the thread has none again. */
+	cmp rcx, r9
+	jne .Ldpi_set_slow
+	xor ecx, ecx
+.Ldpi_set_store:
+	mov eax, dword ptr gs:0x940
+	mov dword ptr gs:0x940, ecx
+	test eax, eax
+	cmovz eax, r9d
 	ret
+	.balign 4
+.Ldpi_set_named:
+	.long 0x40006010, 0x22, 0x12, 0x6011, 0x6010
 .Ldpi_set_slow:
 	.byte 0xe9
 	.long 0
@@ -2313,11 +2398,13 @@ raven_prelude_dpi_get:
 	mov r10, qword ptr [rip + 0]
 	test r10, r10
 	je .Ldpi_get_slow
-	mov rax, qword ptr [r10 + 0x760]
-	test rax, rax
-	jne .Ldpi_get_1f
-	mov rax, 0xffffffffffffffff
-.Ldpi_get_1f:
+	mov eax, dword ptr gs:0x940
+	test eax, eax
+	jne .Ldpi_get_own
+	mov eax, dword ptr [r10 + 0x760]
+	test eax, eax
+	je .Ldpi_get_slow
+.Ldpi_get_own:
 	ret
 .Ldpi_get_slow:
 	.byte 0xe9
@@ -3157,101 +3244,191 @@ raven_prelude_theme_flags:
 	.long 0
 raven_prelude_theme_flags_end:
 
-	.global raven_prelude_string_compare, raven_prelude_string_compare_end
-raven_prelude_string_compare:
+/* CompareStringEx takes the locale's name and CompareStringW its identifier. */
+	.macro string_compare_prelude name, named
+	.global raven_prelude_string_\name, raven_prelude_string_\name\()_end
+raven_prelude_string_\name:
 	test r8, r8
-	je .Lstring_compare_slow
+	je .Lstring_\name\()_slow
 	mov r10, qword ptr [rsp + 0x28]
 	test r10, r10
-	je .Lstring_compare_slow
+	je .Lstring_\name\()_slow
+	/* Digits as numbers, and flags that cannot be meant together. */
+	test edx, 0x8
+	jne .Lstring_\name\()_slow
+	mov eax, edx
+	and eax, 0x11
+	cmp eax, 0x11
+	je .Lstring_\name\()_slow
+	mov eax, edx
+	and eax, 0x22
+	cmp eax, 0x22
+	je .Lstring_\name\()_slow
 	mov r11d, dword ptr [rsp + 0x30]
 	mov r9d, r9d
 	test r9d, r9d
-	jns .Lstring_compare_34
+	jns .Lstring_\name\()_counted
 	xor r9d, r9d
-.Lstring_compare_27:
+.Lstring_\name\()_count:
 	cmp word ptr [r8 + r9 * 2], 0x0
-	je .Lstring_compare_34
+	je .Lstring_\name\()_counted
 	inc r9
-	jmp .Lstring_compare_27
-.Lstring_compare_34:
+	jmp .Lstring_\name\()_count
+.Lstring_\name\()_counted:
 	test r11d, r11d
-	jns .Lstring_compare_49
+	jns .Lstring_\name\()_both_counted
 	xor r11d, r11d
-.Lstring_compare_3c:
+.Lstring_\name\()_count_other:
 	cmp word ptr [r10 + r11 * 2], 0x0
-	je .Lstring_compare_49
+	je .Lstring_\name\()_both_counted
 	inc r11
-	jmp .Lstring_compare_3c
-.Lstring_compare_49:
+	jmp .Lstring_\name\()_count_other
+.Lstring_\name\()_both_counted:
 	push rbx
 	push rsi
+	push rdi
+	push rcx
+	/* Whether the language is English or none, whose letters have no order of their own. */
+	xor edi, edi
+	.if \named
+	test rcx, rcx
+	je .Lstring_\name\()_begin
+	movzx eax, word ptr [rcx]
+	test eax, eax
+	je .Lstring_\name\()_plain
+	cmp eax, 0x65
+	jne .Lstring_\name\()_begin
+	cmp word ptr [rcx + 2], 0x6e
+	jne .Lstring_\name\()_begin
+	movzx eax, word ptr [rcx + 4]
+	test eax, eax
+	je .Lstring_\name\()_plain
+	cmp eax, 0x2d
+	jne .Lstring_\name\()_begin
+	.else
+	cmp ecx, 0x7f
+	je .Lstring_\name\()_plain
+	and ecx, 0xf03ff
+	cmp ecx, 0x9
+	jne .Lstring_\name\()_begin
+	.endif
+.Lstring_\name\()_plain:
+	inc edi
+.Lstring_\name\()_begin:
 	xor ecx, ecx
-.Lstring_compare_4d:
+.Lstring_\name\()_next:
 	cmp rcx, r9
-	je .Lstring_compare_91
+	je .Lstring_\name\()_ended
 	cmp rcx, r11
-	je .Lstring_compare_91
+	je .Lstring_\name\()_ended
 	movzx eax, word ptr [r8 + rcx * 2]
 	movzx ebx, word ptr [r10 + rcx * 2]
 	cmp eax, 0x80
-	jae .Lstring_compare_d8
-	cmp ebx, 0x80
-	jae .Lstring_compare_d8
+	jae .Lstring_\name\()_give_up
+	cmp eax, ebx
+	je .Lstring_\name\()_same
+	/* Only letters and digits differ in a way that one character tells. */
+	test edi, edi
+	je .Lstring_\name\()_give_up
 	lea esi, [rax - 0x61]
 	cmp esi, 0x19
-	ja .Lstring_compare_7b
+	ja .Lstring_\name\()_folded
 	sub eax, 0x20
-.Lstring_compare_7b:
+.Lstring_\name\()_folded:
 	lea esi, [rbx - 0x61]
 	cmp esi, 0x19
-	ja .Lstring_compare_86
+	ja .Lstring_\name\()_other_folded
 	sub ebx, 0x20
-.Lstring_compare_86:
+.Lstring_\name\()_other_folded:
 	cmp eax, ebx
-	jb .Lstring_compare_c2
-	ja .Lstring_compare_c9
+	je .Lstring_\name\()_same
+	lea esi, [rax - 0x41]
+	cmp esi, 0x19
+	jbe .Lstring_\name\()_known
+	lea esi, [rax - 0x30]
+	cmp esi, 0x9
+	ja .Lstring_\name\()_give_up
+.Lstring_\name\()_known:
+	lea esi, [rbx - 0x41]
+	cmp esi, 0x19
+	jbe .Lstring_\name\()_both_known
+	lea esi, [rbx - 0x30]
+	cmp esi, 0x9
+	ja .Lstring_\name\()_give_up
+.Lstring_\name\()_both_known:
+	cmp eax, ebx
+	jb .Lstring_\name\()_less
+	jmp .Lstring_\name\()_greater
+.Lstring_\name\()_same:
 	inc rcx
-	jmp .Lstring_compare_4d
-.Lstring_compare_91:
+	jmp .Lstring_\name\()_next
+.Lstring_\name\()_ended:
 	cmp r9, r11
-	jb .Lstring_compare_c2
-	ja .Lstring_compare_c9
-	test edx, 0x10000011
-	jne .Lstring_compare_d0
+	je .Lstring_\name\()_cases
+	/* The longer text comes after if what it goes on with is a letter or a digit. */
+	test edi, edi
+	je .Lstring_\name\()_give_up
+	mov rsi, r8
+	cmp r9, r11
+	ja .Lstring_\name\()_rest
+	mov rsi, r10
+.Lstring_\name\()_rest:
+	movzx eax, word ptr [rsi + rcx * 2]
+	lea ebx, [rax - 0x30]
+	cmp ebx, 0x9
+	jbe .Lstring_\name\()_longer
+	or eax, 0x20
+	lea ebx, [rax - 0x61]
+	cmp ebx, 0x19
+	ja .Lstring_\name\()_give_up
+.Lstring_\name\()_longer:
+	cmp r9, r11
+	jb .Lstring_\name\()_less
+	jmp .Lstring_\name\()_greater
+.Lstring_\name\()_cases:
+	test edx, 0x11
+	jne .Lstring_\name\()_equal
 	xor ecx, ecx
-.Lstring_compare_a2:
+.Lstring_\name\()_next_case:
 	cmp rcx, r9
-	je .Lstring_compare_d0
+	je .Lstring_\name\()_equal
 	movzx eax, word ptr [r8 + rcx * 2]
 	movzx ebx, word ptr [r10 + rcx * 2]
 	cmp eax, ebx
-	jne .Lstring_compare_ba
+	jne .Lstring_\name\()_case
 	inc rcx
-	jmp .Lstring_compare_a2
-.Lstring_compare_ba:
+	jmp .Lstring_\name\()_next_case
+.Lstring_\name\()_case:
 	lea esi, [rax - 0x41]
 	cmp esi, 0x19
-	jbe .Lstring_compare_c9
-.Lstring_compare_c2:
+	jbe .Lstring_\name\()_greater
+.Lstring_\name\()_less:
 	mov eax, 0x1
-	jmp .Lstring_compare_d5
-.Lstring_compare_c9:
+	jmp .Lstring_\name\()_done
+.Lstring_\name\()_greater:
 	mov eax, 0x3
-	jmp .Lstring_compare_d5
-.Lstring_compare_d0:
+	jmp .Lstring_\name\()_done
+.Lstring_\name\()_equal:
 	mov eax, 0x2
-.Lstring_compare_d5:
+.Lstring_\name\()_done:
+	pop rcx
+	pop rdi
 	pop rsi
 	pop rbx
 	ret
-.Lstring_compare_d8:
+.Lstring_\name\()_give_up:
+	pop rcx
+	pop rdi
 	pop rsi
 	pop rbx
-.Lstring_compare_slow:
+.Lstring_\name\()_slow:
 	.byte 0xe9
 	.long 0
-raven_prelude_string_compare_end:
+raven_prelude_string_\name\()_end:
+	.endm
+
+	string_compare_prelude compare, 0
+	string_compare_prelude compare_named, 1
 
 	.global raven_prelude_string_lstrlen_w, raven_prelude_string_lstrlen_w_end
 raven_prelude_string_lstrlen_w:
@@ -3359,53 +3536,67 @@ raven_prelude_string_lstrcmp_w:
 	test rdx, rdx
 	je .Lstring_lstrcmp_w_slow
 	xor r8d, r8d
-.Lstring_lstrcmp_w_11:
+	xor r11d, r11d
+.Lstring_lstrcmp_w_next:
 	movzx eax, word ptr [rcx + r8 * 2]
 	movzx r9d, word ptr [rdx + r8 * 2]
 	cmp eax, 0x80
 	jae .Lstring_lstrcmp_w_slow
-	cmp r9d, 0x80
-	jae .Lstring_lstrcmp_w_slow
+	cmp eax, r9d
+	je .Lstring_lstrcmp_w_same
+	/* Only letters, digits and the end differ in a way that one character tells. */
 	lea r10d, [rax - 0x61]
 	cmp r10d, 0x19
-	ja .Lstring_lstrcmp_w_38
+	ja .Lstring_lstrcmp_w_folded
 	sub eax, 0x20
-.Lstring_lstrcmp_w_38:
+.Lstring_lstrcmp_w_folded:
 	lea r10d, [r9 - 0x61]
 	cmp r10d, 0x19
-	ja .Lstring_lstrcmp_w_46
+	ja .Lstring_lstrcmp_w_other_folded
 	sub r9d, 0x20
-.Lstring_lstrcmp_w_46:
+.Lstring_lstrcmp_w_other_folded:
 	cmp eax, r9d
-	jb .Lstring_lstrcmp_w_7b
-	ja .Lstring_lstrcmp_w_81
-	test eax, eax
-	je .Lstring_lstrcmp_w_56
-	inc r8
-	jmp .Lstring_lstrcmp_w_11
-.Lstring_lstrcmp_w_56:
-	xor r8d, r8d
-.Lstring_lstrcmp_w_59:
-	movzx eax, word ptr [rcx + r8 * 2]
-	movzx r9d, word ptr [rdx + r8 * 2]
-	cmp eax, r9d
-	jne .Lstring_lstrcmp_w_71
-	test eax, eax
-	je .Lstring_lstrcmp_w_87
-	inc r8
-	jmp .Lstring_lstrcmp_w_59
-.Lstring_lstrcmp_w_71:
+	je .Lstring_lstrcmp_w_case
 	lea r10d, [rax - 0x41]
 	cmp r10d, 0x19
-	jbe .Lstring_lstrcmp_w_81
-.Lstring_lstrcmp_w_7b:
-	mov eax, 0xffffffff
-	ret
-.Lstring_lstrcmp_w_81:
+	jbe .Lstring_lstrcmp_w_known
+	test eax, eax
+	je .Lstring_lstrcmp_w_known
+	lea r10d, [rax - 0x30]
+	cmp r10d, 0x9
+	ja .Lstring_lstrcmp_w_slow
+.Lstring_lstrcmp_w_known:
+	lea r10d, [r9 - 0x41]
+	cmp r10d, 0x19
+	jbe .Lstring_lstrcmp_w_both_known
+	test r9d, r9d
+	je .Lstring_lstrcmp_w_both_known
+	lea r10d, [r9 - 0x30]
+	cmp r10d, 0x9
+	ja .Lstring_lstrcmp_w_slow
+.Lstring_lstrcmp_w_both_known:
+	cmp eax, r9d
 	mov eax, 0x1
+	ja .Lstring_lstrcmp_w_done
+	mov eax, 0xffffffff
+.Lstring_lstrcmp_w_done:
 	ret
-.Lstring_lstrcmp_w_87:
-	xor eax, eax
+	/* The first difference of case decides where nothing else does: the small letter comes first. */
+.Lstring_lstrcmp_w_case:
+	test r11d, r11d
+	jne .Lstring_lstrcmp_w_go_on
+	mov r11d, 0x1
+	cmp ax, word ptr [rcx + r8 * 2]
+	je .Lstring_lstrcmp_w_go_on
+	mov r11d, 0xffffffff
+.Lstring_lstrcmp_w_go_on:
+	inc r8
+	jmp .Lstring_lstrcmp_w_next
+.Lstring_lstrcmp_w_same:
+	inc r8
+	test eax, eax
+	jne .Lstring_lstrcmp_w_next
+	mov eax, r11d
 	ret
 .Lstring_lstrcmp_w_slow:
 	.byte 0xe9
@@ -3840,6 +4031,210 @@ raven_prelude_queued_\name\()_end:
 	queued gl_draw_elements, 4, gl_draw_elements
 	queued gl_bind_buffer, 2, gl_bind_buffer
 
+/* The drawing a thread leaves in the ring of its block (see DrawingQueue in served_queue.h): MoveToEx without the old position, LineTo,
+ * a plain BitBlt, PatBlt, FillRect, and TextOutW and ExtTextOutW of a short text. The contexts' table must say the context is plain (see
+ * NativeWindows::publish_dc), and the arguments must be ones the call cannot refuse: everything else, and a ring that stays full, takes
+ * the stub. */
+	.macro drawn_begin name
+	.global raven_prelude_drawn_\name, raven_prelude_drawn_\name\()_rounds, raven_prelude_drawn_\name\()_end
+raven_prelude_drawn_\name:
+	mov r10, qword ptr [rip + 0]
+	test r10, r10
+	je .Ldrawn_\name\()_slow
+	mov r11, qword ptr [r10 + 0x748]
+	test r11, r11
+	je .Ldrawn_\name\()_slow
+	mov r10, rcx
+	drawn_context \name
+	.endm
+
+/* The context in R10 is plain; R11 holds the contexts' table. */
+	.macro drawn_context name
+	test r10, r10
+	je .Ldrawn_\name\()_slow
+	mov eax, r10d
+	and eax, 0x3ff
+	shl eax, 5
+	lea rax, [r11 + rax + 0x1000]
+	test dword ptr [rax + 0x18], 4
+	je .Ldrawn_\name\()_slow
+	cmp r10, qword ptr [rax]
+	jne .Ldrawn_\name\()_slow
+	.endm
+
+/* A coordinate from -2^18 to 2^18, so that no line is too long to draw. */
+	.macro drawn_near name, register
+	lea eax, [\register + 0x40000]
+	cmp eax, 0x80000
+	ja .Ldrawn_\name\()_slow
+	.endm
+
+/* The next record in R10, with its kind and the first arguments; R11 is the ring, at the block's second page. In a full ring the thread
+ * waits until four records are drawn, not until all are, so that it goes on beside its host thread; drawings that take long send it to
+ * the stub. The runtime makes the rounds of the wait those of the processor, in the field that ends at `rounds` (see spin.h). */
+	.macro drawn_record name, kind
+	mov r11, qword ptr gs:[0x1ff0]
+	test r11, r11
+	je .Ldrawn_\name\()_slow
+	add r11, 0x1000
+	cmp qword ptr [r11 + 8], 1
+	jne .Ldrawn_\name\()_slow
+	mov rax, qword ptr [r11]
+	cmp rax, qword ptr [r11 + 0x10]
+	jne 1f
+	mov r10d, 2000
+raven_prelude_drawn_\name\()_rounds:
+3:	mov rax, qword ptr [r11 + 0x40]
+	add rax, 28
+	cmp rax, qword ptr [r11]
+	jae 4f
+	pause
+	dec r10d
+	jnz 3b
+	jmp .Ldrawn_\name\()_slow
+4:	add rax, 4
+	mov qword ptr [r11 + 0x10], rax
+	mov rax, qword ptr [r11]
+1:	and eax, 31
+	shl eax, 8
+	lea r10, [r11 + rax + 0x100]
+	mov qword ptr [r10], \kind
+	mov qword ptr [r10 + 8], rcx
+	mov qword ptr [r10 + 16], rdx
+	mov qword ptr [r10 + 24], r8
+	.endm
+
+/* Hands the record over. The exchange orders it before the look at the bell of a host thread that sleeps, as in a served stub. */
+	.macro drawn_end name
+	mov rax, qword ptr [r11]
+	inc rax
+	xchg qword ptr [r11], rax
+	mov rax, qword ptr [r11 - 0x1000 + 168]
+	test rax, rax
+	je 2f
+	lea r10, [r11 - 0x1000]
+	call rax
+2:	mov eax, 1
+	ret
+.Ldrawn_\name\()_slow:
+	.byte 0xe9
+	.long 0
+raven_prelude_drawn_\name\()_end:
+	.endm
+
+/* The characters at R9, their count on the stack. Nothing is pushed: a string that cannot be read faults as in any other function. */
+	.macro drawn_characters count
+	mov eax, dword ptr [rsp + \count]
+	mov qword ptr [r10 + 32], rax
+1:	movzx edx, word ptr [r9 + rax * 2 - 2]
+	mov word ptr [r10 + rax * 2 + 38], dx
+	dec eax
+	jnz 1b
+	.endm
+
+	drawn_begin move
+	test r9, r9
+	jne .Ldrawn_move_slow
+	drawn_near move, rdx
+	drawn_near move, r8
+	drawn_record move, 1
+	drawn_end move
+
+	drawn_begin line
+	drawn_near line, rdx
+	drawn_near line, r8
+	drawn_record line, 2
+	drawn_end line
+
+	drawn_begin copy
+	mov r10, qword ptr [rsp + 48]
+	drawn_context copy
+	cmp dword ptr [rsp + 72], 0xcc0020
+	jne .Ldrawn_copy_slow
+	lea eax, [r9 - 1]
+	cmp eax, 0x7fff
+	ja .Ldrawn_copy_slow
+	mov eax, dword ptr [rsp + 40]
+	dec eax
+	cmp eax, 0x7fff
+	ja .Ldrawn_copy_slow
+	drawn_record copy, 3
+	mov qword ptr [r10 + 32], r9
+	.irp word, 40, 48, 56, 64
+	mov rax, qword ptr [rsp + \word]
+	mov qword ptr [r10 + \word], rax
+	.endr
+	drawn_end copy
+
+	drawn_begin paint
+	mov eax, dword ptr [rsp + 48]
+	cmp eax, 0xf00021
+	je 3f
+	cmp eax, 0x42
+	je 3f
+	cmp eax, 0xff0062
+	je 3f
+	cmp eax, 0x550009
+	je 3f
+	cmp eax, 0x5a0049
+	jne .Ldrawn_paint_slow
+3:	lea eax, [r9 - 1]
+	cmp eax, 0x7fff
+	ja .Ldrawn_paint_slow
+	mov eax, dword ptr [rsp + 40]
+	dec eax
+	cmp eax, 0x7fff
+	ja .Ldrawn_paint_slow
+	drawn_record paint, 4
+	mov qword ptr [r10 + 32], r9
+	mov rax, qword ptr [rsp + 40]
+	mov qword ptr [r10 + 40], rax
+	mov rax, qword ptr [rsp + 48]
+	mov qword ptr [r10 + 48], rax
+	drawn_end paint
+
+/* FillRect: the brush must stand in the table the runtime writes after the log of contexts (see DesktopObjects::show_brush). */
+	drawn_begin fill
+	test rdx, rdx
+	je .Ldrawn_fill_slow
+	test r8, r8
+	je .Ldrawn_fill_slow
+	movzx eax, r8b
+	cmp qword ptr [r11 + rax * 8 + 0x400], r8
+	jne .Ldrawn_fill_slow
+	drawn_record fill, 6
+	mov qword ptr [r10 + 48], r8
+	movups xmm0, xmmword ptr [rdx]
+	movups xmmword ptr [r10 + 16], xmm0
+	drawn_end fill
+
+	drawn_begin text
+	test r9, r9
+	je .Ldrawn_text_slow
+	mov eax, dword ptr [rsp + 40]
+	dec eax
+	cmp eax, 107
+	ja .Ldrawn_text_slow
+	drawn_record text, 5
+	drawn_characters 40
+	drawn_end text
+
+	drawn_begin text_extended
+	test r9d, r9d
+	jne .Ldrawn_text_extended_slow
+	cmp qword ptr [rsp + 48], 0
+	je .Ldrawn_text_extended_slow
+	cmp qword ptr [rsp + 64], 0
+	jne .Ldrawn_text_extended_slow
+	mov eax, dword ptr [rsp + 56]
+	dec eax
+	cmp eax, 107
+	ja .Ldrawn_text_extended_slow
+	drawn_record text_extended, 5
+	mov r9, qword ptr [rsp + 48]
+	drawn_characters 56
+	drawn_end text_extended
+
 /* An export of ntdll that is a system service, in the 24 bytes of Windows 10's: programs that hook ntdll check them, copy them
  * elsewhere and run the copy (Chromium's sandbox/win/src/service_resolver_64.cc shows which they check). The runtime writes the number
  * where `service` ends and the address of its flag where `flag` ends. With the flag clear the export makes the system call. With it set
@@ -3935,6 +4330,7 @@ raven_prelude_event_\name:
 	lock inc dword ptr [r8 + 12]
 raven_prelude_event_\name\()_opened:
 	mov r11, qword ptr [r8]
+	btr r11, 61
 	btr r11, 62
 	cmp rcx, r11
 	jne raven_prelude_event_\name\()_left
@@ -3973,10 +4369,10 @@ raven_prelude_event_\name\()_end:
 	guest_event reset, 0x80044e89
 
 /* ReleaseSemaphore of a semaphore the runtime lets the guest work, in the same table and window as the events: NTSYNC_IOC_SEM_RELEASE,
- * _IOWR('N', 0x81, __u32), adds the count the caller's home space holds and gives back the previous one there. A release that asks
- * for the previous count, or of no count at all, goes to the runtime, as does one the kernel refuses (beyond the maximum), with the
- * caller's registers: the count is kept in the home space before `restart`, where a thread the runtime moves back to resumes, since
- * RDX and R8 hold other words in the window. */
+ * _IOWR('N', 0x81, __u32), adds the count the caller's home space holds and gives back the previous one there, for the caller's word
+ * when that is on the thread's own stack: storing there does not fault. A release of no count goes to the runtime, as does one the
+ * kernel refuses for another reason than the maximum, with the caller's registers: the count and the word's address are in the home space
+ * before `restart`, where a thread the runtime moves back to resumes, since RDX and R8 hold other words in the window. */
 	.global raven_prelude_semaphore_release, raven_prelude_semaphore_release_restart, raven_prelude_semaphore_release_opened
 	.global raven_prelude_semaphore_release_saved, raven_prelude_semaphore_release_called, raven_prelude_semaphore_release_returned
 	.global raven_prelude_semaphore_release_closed, raven_prelude_semaphore_release_left, raven_prelude_semaphore_release_end
@@ -3984,11 +4380,17 @@ raven_prelude_semaphore_release:
 	mov r10, qword ptr [rip + 0]
 	test r10, r10
 	je 9f
-	test r8, r8
-	jne 9f
 	test edx, edx
 	jle 9f
-	mov dword ptr [rsp + 8], edx
+	test r8, r8
+	je 1f
+	cmp r8, qword ptr gs:[0x10]
+	jb 9f
+	lea r11, [r8 + 4]
+	cmp r11, qword ptr gs:[8]
+	ja 9f
+1:	mov dword ptr [rsp + 8], edx
+	mov qword ptr [rsp + 32], r8
 raven_prelude_semaphore_release_restart:
 	mov eax, ecx
 	shr eax, 2
@@ -3998,6 +4400,7 @@ raven_prelude_semaphore_release_restart:
 	lock inc dword ptr [r8 + 12]
 raven_prelude_semaphore_release_opened:
 	mov r11, qword ptr [r8]
+	btr r11, 61
 	btr r11, 62
 	cmp rcx, r11
 	jne raven_prelude_semaphore_release_left
@@ -4020,17 +4423,203 @@ raven_prelude_semaphore_release_returned:
 raven_prelude_semaphore_release_closed:
 	mov rcx, r9
 	test rax, rax
-	jne 8f
+	jne 7f
 	lock inc qword ptr [r10 + 8]
-	mov eax, 1
+	mov rdx, qword ptr [rsp + 32]
+	test rdx, rdx
+	je 2f
+	mov eax, dword ptr [rsp + 8]
+	mov dword ptr [rdx], eax
+2:	mov eax, 1
+	ret
+/* -EOVERFLOW: a release past the semaphore's maximum changes nothing and fails with ERROR_TOO_MANY_POSTS, as the runtime answers it. */
+7:	cmp rax, -75
+	jne 8f
+	mov dword ptr gs:0x68, 298
+	xor eax, eax
 	ret
 raven_prelude_semaphore_release_left:
 	lock dec dword ptr [r8 + 12]
 8:	mov edx, dword ptr [rsp + 8]
-	xor r8d, r8d
+	mov r8, qword ptr [rsp + 32]
 9:	.byte 0xe9
 	.long 0
 raven_prelude_semaphore_release_end:
+
+/* NtQueryEvent of an event the runtime lets the guest work and whose handle may ask for its state (bit 61), in the same table and window:
+ * NTSYNC_IOC_EVENT_READ, _IOR('N', 0x8d, struct ntsync_event_args), fills the caller's EVENT_BASIC_INFORMATION, whose first word is 0 for
+ * the manual event the kernel calls 1. The service's entry leads here (see map_service_page), so the way to the runtime is an address the
+ * code ends with. Only EventBasicInformation is asked here, and the length goes back only to the thread's own stack: the kernel says of
+ * the information, and the stack's bounds of the length, that writing them does not fault. The information's address is in the home space
+ * before `restart`, and what the other registers held is known. */
+	.global raven_prelude_event_query, raven_prelude_event_query_restart, raven_prelude_event_query_opened
+	.global raven_prelude_event_query_saved, raven_prelude_event_query_called, raven_prelude_event_query_returned
+	.global raven_prelude_event_query_closed, raven_prelude_event_query_left, raven_prelude_event_query_end
+raven_prelude_event_query:
+	mov r10, qword ptr [rip + 0]
+	test r10, r10
+	je 9f
+	test edx, edx
+	jne 9f
+	cmp r9d, 8
+	jne 9f
+	test r8, r8
+	je 9f
+	test r8b, 3
+	jne 9f
+	mov rax, qword ptr [rsp + 40]
+	test rax, rax
+	je 1f
+	cmp rax, qword ptr gs:[0x10]
+	jb 9f
+	lea r11, [rax + 4]
+	cmp r11, qword ptr gs:[8]
+	ja 9f
+1:	mov qword ptr [rsp + 32], r8
+raven_prelude_event_query_restart:
+	mov eax, ecx
+	shr eax, 2
+	and eax, 0xfff
+	shl eax, 4
+	lea r8, [r10 + rax + 0x40]
+	lock inc dword ptr [r8 + 12]
+raven_prelude_event_query_opened:
+	mov r11, qword ptr [r8]
+	btr r11, 62
+	btr r11, 61
+	jnc raven_prelude_event_query_left
+	cmp rcx, r11
+	jne raven_prelude_event_query_left
+	cmp qword ptr [r10], 0
+	jne raven_prelude_event_query_left
+	mov qword ptr [rsp + 16], rdi
+	mov qword ptr [rsp + 24], rsi
+raven_prelude_event_query_saved:
+	mov r9, rcx
+	mov edi, dword ptr [r8 + 8]
+	mov esi, 0x80084e8d
+	mov rdx, qword ptr [rsp + 32]
+	mov eax, 16
+raven_prelude_event_query_called:
+	call qword ptr [r10 + 16]
+raven_prelude_event_query_returned:
+	mov rdi, qword ptr [rsp + 16]
+	mov rsi, qword ptr [rsp + 24]
+	lock dec dword ptr [r8 + 12]
+raven_prelude_event_query_closed:
+	mov rcx, r9
+	test rax, rax
+	jne 8f
+	lock inc qword ptr [r10 + 8]
+	mov r8, qword ptr [rsp + 32]
+	xor dword ptr [r8], 1
+	mov rdx, qword ptr [rsp + 40]
+	test rdx, rdx
+	je 2f
+	mov dword ptr [rdx], 8
+2:	xor eax, eax
+	ret
+raven_prelude_event_query_left:
+	lock dec dword ptr [r8 + 12]
+8:	mov r8, qword ptr [rsp + 32]
+	xor edx, edx
+	mov r9d, 8
+9:	mov r10, rcx
+	.byte 0xff, 0x25		/* jmp qword ptr [rip + 0] */
+	.long 0
+	.quad 0
+raven_prelude_event_query_end:
+
+/* The time in milliseconds at the home space's first word, as the deadline on the monotonic clock a wait of the guest is given at 0x310
+ * of the thread's block, whose address is then in R11. RCX comes back from R9, and a clock that cannot be read leaves to `refused`. */
+	.macro wait_deadline refused
+	mov eax, dword ptr [rsp + 8]
+	cmp eax, -1
+	je 2f
+	test eax, eax
+	je 1f
+	mov r9, rcx
+	mov qword ptr [rsp + 16], rdi
+	mov qword ptr [rsp + 24], rsi
+	mov edi, 1
+	mov rsi, qword ptr gs:0x30
+	add rsi, 0x310
+	mov eax, 228
+	call qword ptr [r10 + 16]
+	mov rdi, qword ptr [rsp + 16]
+	mov rsi, qword ptr [rsp + 24]
+	mov rcx, r9
+	test rax, rax
+	jne \refused
+	mov r11, qword ptr gs:0x30
+	imul rax, qword ptr [r11 + 0x310], 1000000000
+	add rax, qword ptr [r11 + 0x318]
+	mov edx, dword ptr [rsp + 8]
+	imul rdx, rdx, 1000000
+	add rax, rdx
+	jmp 1f
+2:	mov rax, -1
+1:	mov r11, qword ptr gs:0x30
+	mov qword ptr [r11 + 0x310], rax
+	.endm
+
+/* A thread whose last waits were short tries before it sleeps: what it waits for comes sooner than the kernel puts a thread to sleep and
+ * wakes it. A try is the whole wait again with a deadline that has passed (0), for as many ticks of the time stamp counter as the table's
+ * header allows, none on one processor. The thread's block keeps the deadline at 0x648, the counter where the wait began at 0x650 and at
+ * 0x658 how many short waits came in a row, up to two. A thread stopped meanwhile goes on from there as from any wait. RAX is the
+ * deadline and R11 the block. */
+	.macro begin_tries
+	mov qword ptr [r11 + 0x648], rax
+	mov r8, rax
+	rdtsc
+	shl rdx, 32
+	or rax, rdx
+	mov qword ptr [r11 + 0x650], rax
+	test r8, r8
+	je 4f
+	cmp dword ptr [r11 + 0x658], 2
+	jb 4f
+	mov qword ptr [r11 + 0x310], 0
+4:
+	.endm
+
+/* After a wait that ended with its deadline: again from `restart`, or on with a time that ran out. */
+	.macro try_again restart
+	mov r11, qword ptr gs:0x30
+	mov rax, qword ptr [r11 + 0x648]
+	cmp rax, qword ptr [r11 + 0x310]
+	je 4f
+	rdtsc
+	shl rdx, 32
+	or rax, rdx
+	sub rax, qword ptr [r11 + 0x650]
+	mov edx, dword ptr [r10 + 32]
+	cmp rax, rdx
+	jb 3f
+	mov rax, qword ptr [r11 + 0x648]
+	mov qword ptr [r11 + 0x310], rax
+3:	pause
+	jmp \restart
+4:
+	.endm
+
+/* After a wait that got what it waited for, in RAX, with the block in R11: whether it was a short one. */
+	.macro note_wait
+	mov r8, rax
+	rdtsc
+	shl rdx, 32
+	or rax, rdx
+	sub rax, qword ptr [r11 + 0x650]
+	mov edx, dword ptr [r10 + 32]
+	cmp rax, rdx
+	mov edx, 0
+	jae 3f
+	mov edx, dword ptr [r11 + 0x658]
+	cmp edx, 2
+	adc edx, 0
+3:	mov dword ptr [r11 + 0x658], edx
+	mov rax, r8
+	.endm
 
 /* WaitForSingleObject of an event or semaphore the runtime lets the guest work, in the same table and window: NTSYNC_IOC_WAIT_ANY,
  * _IOWR('N', 0x82, struct ntsync_wait_args), on the table's device for the object and the table's alert, for a handle its slot marks
@@ -4049,33 +4638,8 @@ raven_prelude_wait_single:
 	cmp dword ptr [r10 + 24], 0
 	jl 9f
 	mov dword ptr [rsp + 8], edx
-	mov rax, -1
-	cmp edx, -1
-	je 1f
-	xor eax, eax
-	test edx, edx
-	je 1f
-	mov r9, rcx
-	mov qword ptr [rsp + 16], rdi
-	mov qword ptr [rsp + 24], rsi
-	mov edi, 1
-	mov rsi, qword ptr gs:0x30
-	add rsi, 0x310
-	mov eax, 228
-	call qword ptr [r10 + 16]
-	mov rdi, qword ptr [rsp + 16]
-	mov rsi, qword ptr [rsp + 24]
-	mov rcx, r9
-	test rax, rax
-	jne 8f
-	mov r11, qword ptr gs:0x30
-	imul rax, qword ptr [r11 + 0x310], 1000000000
-	add rax, qword ptr [r11 + 0x318]
-	mov edx, dword ptr [rsp + 8]
-	imul rdx, rdx, 1000000
-	add rax, rdx
-1:	mov r11, qword ptr gs:0x30
-	mov qword ptr [r11 + 0x310], rax
+	wait_deadline 8f
+	begin_tries
 raven_prelude_wait_single_restart:
 	mov eax, ecx
 	shr eax, 2
@@ -4084,9 +4648,11 @@ raven_prelude_wait_single_restart:
 	lea r8, [r10 + rax + 0x40]
 	lock inc dword ptr [r8 + 12]
 raven_prelude_wait_single_opened:
-	mov r11, rcx
-	bts r11, 62
-	cmp r11, qword ptr [r8]
+	mov r11, qword ptr [r8]
+	btr r11, 61
+	btr r11, 62
+	jnc raven_prelude_wait_single_left
+	cmp rcx, r11
 	jne raven_prelude_wait_single_left
 	cmp qword ptr [r10], 0
 	jne raven_prelude_wait_single_left
@@ -4125,9 +4691,11 @@ raven_prelude_wait_single_closed:
 	cmp dword ptr [r11 + 0x324], 0
 	jne 8f
 	lock inc qword ptr [r10 + 8]
+	note_wait
 	xor eax, eax
 	ret
-2:	mov eax, 0x102
+2:	try_again raven_prelude_wait_single_restart
+	mov eax, 0x102
 	ret
 raven_prelude_wait_single_left:
 	lock dec dword ptr [r8 + 12]
@@ -4135,5 +4703,137 @@ raven_prelude_wait_single_left:
 9:	.byte 0xe9
 	.long 0
 raven_prelude_wait_single_end:
+
+/* A wait for several objects counts itself among the users of each one's slot, and keeps their addresses from 0x440 of the thread's
+ * block (R11), where their ECX handles were, with their count at 0x640: the runtime finds them there when it stops the thread. The slot in
+ * R8 between `opened` and `noted`, or at the label that lets one go, is counted on top of them. The kernel's descriptors go to 0x340. */
+	.macro open_slots name
+	xor edx, edx
+3:	mov r9, qword ptr [r11 + rdx * 8 + 0x440]
+	mov eax, r9d
+	shr eax, 2
+	and eax, 0xfff
+	shl eax, 4
+	lea r8, [r10 + rax + 0x40]
+	lock inc dword ptr [r8 + 12]
+raven_prelude_\name\()_opened:
+	mov qword ptr [r11 + rdx * 8 + 0x440], r8
+	inc dword ptr [r11 + 0x640]
+raven_prelude_\name\()_noted:
+	mov rax, qword ptr [r8]
+	btr rax, 61
+	btr rax, 62
+	jnc raven_prelude_\name\()_left
+	cmp rax, r9
+	jne raven_prelude_\name\()_left
+	mov eax, dword ptr [r8 + 8]
+	mov dword ptr [r11 + rdx * 4 + 0x340], eax
+	inc edx
+	cmp edx, ecx
+	jb 3b
+	.endm
+
+/* Leaves the slots again, the last first. RAX stays as it is. */
+	.macro leave_slots letting, done
+4:	mov ecx, dword ptr [r11 + 0x640]
+	sub ecx, 1
+	jb \done
+	mov r8, qword ptr [r11 + rcx * 8 + 0x440]
+	mov dword ptr [r11 + 0x640], ecx
+\letting:
+	lock dec dword ptr [r8 + 12]
+	jmp 4b
+	.endm
+
+/* WaitForMultipleObjects of up to 64 such objects: NTSYNC_IOC_WAIT_ANY and, one further, NTSYNC_IOC_WAIT_ALL. The handles are read before
+ * the first slot is opened, where a fault leaves nothing behind. The time, the count and the kind of wait, and the handles' address are in
+ * the home space from before `restart` on. The index the kernel gives is the count for the alert. */
+	.global raven_prelude_wait_several, raven_prelude_wait_several_restart, raven_prelude_wait_several_opened, raven_prelude_wait_several_noted
+	.global raven_prelude_wait_several_saved, raven_prelude_wait_several_called, raven_prelude_wait_several_returned
+	.global raven_prelude_wait_several_letting, raven_prelude_wait_several_closed, raven_prelude_wait_several_left
+	.global raven_prelude_wait_several_giving, raven_prelude_wait_several_gave, raven_prelude_wait_several_end
+raven_prelude_wait_several:
+	mov r10, qword ptr [rip + 0]
+	test r10, r10
+	je 9f
+	cmp dword ptr [r10 + 24], 0
+	jl 9f
+	lea eax, [rcx - 1]
+	cmp eax, 63
+	ja 9f
+	test rdx, rdx
+	je 9f
+	xor eax, eax
+	test r8d, r8d
+	setne ah
+	or eax, ecx
+	mov dword ptr [rsp + 8], r9d
+	mov dword ptr [rsp + 12], eax
+	mov qword ptr [rsp + 32], rdx
+	wait_deadline 8f
+	begin_tries
+	mov dword ptr [r11 + 0x640], 0
+raven_prelude_wait_several_restart:
+	mov r11, qword ptr gs:0x30
+	mov rdx, qword ptr [rsp + 32]
+	movzx ecx, byte ptr [rsp + 12]
+	xor eax, eax
+2:	mov r8, qword ptr [rdx + rax * 8]
+	mov qword ptr [r11 + rax * 8 + 0x440], r8
+	inc eax
+	cmp eax, ecx
+	jb 2b
+	open_slots wait_several
+	cmp qword ptr [r10], 0
+	jne raven_prelude_wait_several_left
+	mov qword ptr [rsp + 16], rdi
+	mov qword ptr [rsp + 24], rsi
+raven_prelude_wait_several_saved:
+	lea rax, [r11 + 0x340]
+	mov qword ptr [r11 + 0x318], rax
+	mov qword ptr [r11 + 0x320], rcx
+	mov eax, dword ptr gs:0x48
+	shl rax, 32
+	mov qword ptr [r11 + 0x328], rax
+	mov eax, dword ptr [r10 + 28]
+	mov qword ptr [r11 + 0x330], rax
+	mov edi, dword ptr [r10 + 24]
+	movzx esi, byte ptr [rsp + 13]
+	add esi, 0xc0284e82
+	lea rdx, [r11 + 0x310]
+	mov eax, 16
+raven_prelude_wait_several_called:
+	call qword ptr [r10 + 16]
+raven_prelude_wait_several_returned:
+	mov rdi, qword ptr [rsp + 16]
+	mov rsi, qword ptr [rsp + 24]
+	mov r11, qword ptr gs:0x30
+	leave_slots raven_prelude_wait_several_letting, raven_prelude_wait_several_closed
+raven_prelude_wait_several_closed:
+	cmp rax, -110
+	je 5f
+	test rax, rax
+	jne 8f
+	mov r11, qword ptr gs:0x30
+	mov eax, dword ptr [r11 + 0x324]
+	movzx ecx, byte ptr [rsp + 12]
+	cmp eax, ecx
+	jae 8f
+	lock inc qword ptr [r10 + 8]
+	note_wait
+	ret
+5:	try_again raven_prelude_wait_several_restart
+	mov eax, 0x102
+	ret
+raven_prelude_wait_several_left:
+	leave_slots raven_prelude_wait_several_giving, raven_prelude_wait_several_gave
+raven_prelude_wait_several_gave:
+8:	movzx ecx, byte ptr [rsp + 12]
+	mov rdx, qword ptr [rsp + 32]
+	movzx r8d, byte ptr [rsp + 13]
+	mov r9d, dword ptr [rsp + 8]
+9:	.byte 0xe9
+	.long 0
+raven_prelude_wait_several_end:
 
 	.section .note.GNU-stack, "", @progbits

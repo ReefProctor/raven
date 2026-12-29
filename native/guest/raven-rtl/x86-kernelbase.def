@@ -1,0 +1,13 @@
+LIBRARY kernelbase.dll
+EXPORTS
+ EnterCriticalSection@4
+ LCMapStringW@24
+ LeaveCriticalSection@4
+ MultiByteToWideChar@24
+ TlsGetValue@4
+ TlsSetValue@8
+ TryEnterCriticalSection@4
+ WaitOnAddress@16
+ WakeByAddressAll@4
+ WakeByAddressSingle@4
+ WideCharToMultiByte@32

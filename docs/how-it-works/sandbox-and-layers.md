@@ -12,8 +12,8 @@ A program sees the prefix: its `C:` drive, any further drives the prefix has, an
 
 Grants come from four places:
 
-- **At launch**: the program's own folder and every path named on its command line.
-- **The file dialog**: a file opened through Raven's file dialog is granted for reading, a file or folder chosen to save into for writing, for as long as the program runs.
+- **At launch**: the program's own folder and every path named on its command line. A file stays granted to the program, so that a second start can pass it to the copy that already runs.
+- **The file dialog**: a file or folder chosen in Raven's file dialog, to open or to save, is granted to the program for reading and writing. It stays granted.
 - **The control panel**: its Privacy & security page grants folders to every program of the prefix or to one of them.
 - **`sandbox.conf`**: the file beside the prefix the control panel writes. `read PATH` and `write PATH` grant a path to every program, `app-read PROGRAM<tab>PATH` and `app-write PROGRAM<tab>PATH` to one; `network off` and `app-network-off PROGRAM` take the network away.
 
@@ -30,6 +30,19 @@ The checks above live in the runtime, which answers every file call. Should a pr
 What cannot be known in advance, a grant made later through the file dialog, goes through a **broker**: a process started before the confinement, outside it. The runtime asks the broker, which checks the grant itself, opens the path and hands back the descriptor; it also makes, removes and renames on granted paths, starts Raven's trusted programs, and opens web addresses with your desktop's handler. The broker checks the file it opened is the one granted, whatever a link swapped meanwhile.
 
 Where the kernel can, abstract Unix sockets outside the confinement are closed too. `RAVEN_TRACE_CONFINE=1` tells whether the confinement took effect.
+
+## Host bridges
+
+A host bridge is a named pipe that a Linux program, its helper, serves instead of a program of the prefix. Software outside Raven installs the helper.
+
+- The line `bridge NAME` in `sandbox.conf` gives the pipe `\\.\pipe\NAME` to the bridge. A name has letters, digits, `.`, `_` and `-`.
+- The file `/usr/share/raven/bridges/NAME.conf` names the helper, in the line `helper = /absolute/path`.
+
+Only root can have write access to that file, to the helper and to the folders above them. Symbolic links are not permitted there.
+
+When a program opens the pipe, the broker starts a new helper outside the confinement. The helper gets the path of the prefix as its argument and the connection, a socket, as descriptor 3. It starts in the folder `/`. The connection is a byte stream.
+
+No program of the prefix can serve the pipe: `CreateNamedPipe` fails with error 5. When there is no permitted helper, an open fails with error 2, and `sandbox.log` in the prefix gets a line with the refused file. When the runtime is not confined, an open fails with error 5.
 
 ## What each program owns
 

@@ -2,6 +2,7 @@
 
 #include "prefix.h"
 
+#include <dirent.h>
 #include <sys/stat.h>
 
 #include <array>
@@ -28,6 +29,8 @@ public:
 	// lstat (or stat, when it follows a link) of a host path: one on a drive of the prefix is read from the drive's folder, held open, so
 	// the kernel walks only the path below it instead of every folder of the prefix's own path at each call.
 	int status(const std::filesystem::path &host, struct stat &result, bool follow) const;
+	// The folder a host path is looked at from that way, or AT_FDCWD, and its place there, which points into `host`.
+	std::pair<int, const char *> place(const std::filesystem::path &host) const;
 	// Read beside the turn as well, while the turn may change it (see resolves_alone).
 	std::u16string current() const { const std::lock_guard guard(directory_lock); return directory; }
 	const NativePrefix &native_prefix() const { return prefix; }
@@ -50,15 +53,16 @@ public:
 		bool other_width = false;
 	};
 	std::optional<Resolved> resolve(std::u16string_view path) const;
-	// Whether resolve may find the path beside the turn, while the turn changes what it reads: not under the program's layer, whose
-	// records the turn changes, nor on the host drive, whose refusals the sandbox records, nor with WOW64's redirection, which the
-	// thread turns off and on.
+	// Whether resolve may find the path beside the turn, while the turn changes what it reads: not on the host drive, whose refusals the
+	// sandbox records, nor with WOW64's redirection, which the thread turns off and on.
 	bool resolves_alone(std::u16string_view path) const;
 	// Whether a host file or folder appears in the listing of its folder: everything in the prefix's drives, only what the sandbox grants
 	// or leads to on Z:.
 	bool listed(const std::filesystem::path &host) const;
 	// Whether a host file or folder may be changed: everything in the prefix's drives, only what the sandbox grants for writing on Z:.
 	bool changeable(const std::filesystem::path &host) const;
+	// Whether the path is in a folder of the prefix that holds the packages, which no program changes.
+	bool in_package_store(const std::filesystem::path &host) const;
 	// A folder of the prefix, or of the program's layer, where the host really finds it with the links on its way followed, spelled from
 	// the root it lies in; none when it lies in neither. The host resolves a relative link from there.
 	std::optional<std::filesystem::path> real_folder(const std::filesystem::path &folder) const;
@@ -73,9 +77,14 @@ public:
 	bool shared(const std::filesystem::path &host) const;
 	// The layer of an installed program (apps.h): the host path that holds a prefix file or folder for it, its layer's copy when there is one.
 	std::filesystem::path preferred(const std::filesystem::path &host) const;
-	// What a folder holds only on the other side of the layer: in the layer for a prefix folder, in the prefix for a layer folder, less
-	// what the program deleted, by host path. A listing adds them to the folder's own.
-	std::vector<std::filesystem::path> other_entries(const std::filesystem::path &directory) const;
+	// What a program finds in a folder: the wanted names, each with the host path that holds it for the program. A name on both sides of
+	// the program's layer is the layer's; one it deleted is not there. Nothing, with errno, when `listing`, the open folder, cannot be read.
+	struct Entry {
+		std::u16string name;
+		std::filesystem::path host;
+	};
+	std::optional<std::vector<Entry>> entries(const std::filesystem::path &directory, DIR *listing,
+		const std::function<bool(std::u16string_view)> &wanted) const;
 	// Readies a path for a change: a prefix file or folder the program does not own is copied to its layer first, when `copy` asks for
 	// its content, and the path names the copy from then on; a new one is made in the layer. A folder is copied with what it holds only
 	// for a move (`tree`). False when the copy fails.
@@ -146,11 +155,14 @@ private:
 	std::optional<std::filesystem::path> drive_root(char16_t letter) const;
 	// The folder of each drive of the prefix from C: to Y:, opened at its first use (O_PATH); -1 until then.
 	mutable std::array<std::atomic<int>, 23> drive_folders;
+	// The prefix's own folder, held open likewise.
+	mutable std::atomic<int> prefix_folder{-1};
+	int root_folder() const;
 	std::optional<Resolved> resolve_direct(const std::u16string &path) const;
 	// The path relative to the prefix of a prefix or layer host path, and which of them it is in; empty outside both.
 	std::string layer_relative(const std::filesystem::path &host, bool &in_layer) const;
-	std::filesystem::path layer_root() const;
-	void apply_layer(Resolved &result, bool followed = false) const;
+	const std::filesystem::path &layer_root() const;
+	void apply_layer(Resolved &result, bool followed = false, bool straight = false) const;
 	// A prefix path with the links to folders of the prefix on its way followed: the last name too when `whole`.
 	std::filesystem::path through_links(const std::filesystem::path &host, bool whole = false) const;
 	std::optional<Resolved> resolve_virtual(const std::u16string &path) const;

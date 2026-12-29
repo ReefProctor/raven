@@ -5,6 +5,7 @@
 #include "guest_events.h"
 #include "cpu/agent_tasks.h"
 #include "cpu/call_cycles.h"
+#include "cpu/spin.h"
 #include "desktop_lock.h"
 #include "handle_channel.h"
 #include "child_process.h"
@@ -19,6 +20,7 @@
 #include "inherit.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -29,6 +31,8 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
 #include <thread>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -219,6 +223,7 @@ std::shared_ptr<GuestThread> NativeThreads::create(uint64_t start, uint64_t para
 	// Windows sets no small limit: the .NET thread pool parks a few hundred idle workers at once. The cap only stops a runaway loop.
 	if (live() >= 8192)
 		throw std::runtime_error("native guest thread limit reached");
+	const auto awake = process.hold_agent();
 	auto thread = std::make_shared<GuestThread>();
 	const uint64_t size = std::clamp<uint64_t>((stack_size + 0xffff) & ~uint64_t(0xffff), 256 * 1024, 64 * 1024 * 1024);
 	// The stack is reserved, as Windows reserves a thread's stack, and only its top is committed: Windows commits more as the thread
@@ -523,9 +528,10 @@ void NativeThreads::release_resources(GuestThread &thread)
 {
 	if (thread.main || !thread.teb)
 		return;
+	const auto awake = process.hold_agent();
 	process.stop_thread(thread.snapshot);
 	if (thread.snapshot.served_guest) {
-		process.unmap_memory(thread.snapshot.served_guest);
+		process.return_shared_memory(thread.snapshot.served_guest);
 		thread.snapshot.served_guest = 0;
 		thread.snapshot.served_block = nullptr;
 	}
@@ -619,7 +625,21 @@ void NativeThreads::carry_to_main(std::exception_ptr error)
 	pending = std::move(error);
 	// The main thread may wait beside the turn, where nothing rethrows it: called away, it takes the usual way.
 	ended_elsewhere.store(true, std::memory_order_release);
-	call_away(*threads.front());
+	auto &main = *threads.front();
+	call_away(main);
+	if (!threaded || process.gone() || main.state == GuestThread::State::done)
+		return;
+	// Its guest may compute without ever calling, or be suspended: it is stopped where it is, and its host thread comes for the error.
+	bool computing = false;
+	{
+		std::lock_guard lock(gate);
+		computing = main.parked && !main.paused;
+	}
+	if (computing)
+		pause_task_of(main);
+	if (std::exchange(main.suspend_count, 0))
+		raven_waits_resume(kernel_waits(), main.id);
+	resume_task_of(main);
 }
 
 void NativeThreads::check_pending()
@@ -704,7 +724,7 @@ void NativeThreads::schedule()
 		const auto limit = std::min(wake, deadline);
 		// The process sleeps until a host thread nudges it, another process changes a shared object, a pending operation's descriptor is
 		// ready or the earliest timeout, to the nanosecond: a wait cut to whole milliseconds would spin through its last one. Conditions
-		// nothing announces, such as a child process ending, are looked at every 20 ms.
+		// nothing announces are looked at every 20 ms.
 		const auto slice = std::min<std::chrono::nanoseconds>(limit > now ? limit - now : std::chrono::nanoseconds(0), std::chrono::milliseconds(20));
 		if (poll) {
 			poll(std::chrono::ceil<std::chrono::milliseconds>(slice));
@@ -873,7 +893,7 @@ bool NativeThreads::block(std::function<bool()> ready, std::optional<std::chrono
 	const char *api = api_in_progress;
 	me.waiting_in = api;
 	me.waiting_since = began;
-	me.waits.fetch_add(1, std::memory_order_release);
+	me.begin_wait();
 	moved();
 	const bool outer_polled = std::exchange(me.polled, polled);
 	me.seen_signals = 0;
@@ -1416,7 +1436,7 @@ std::optional<uint32_t> NativeThreads::wait_beside(std::span<const uint32_t> obj
 		me->outside_endless = endless;
 		// It waits as one in wait_outside does, so a setter handing over (hand_over_to) finds it and waits for it to go on.
 		me->state = GuestThread::State::waiting;
-		me->waits.fetch_add(1, std::memory_order_release);
+		me->begin_wait();
 	}
 	announce(*me, objects);
 	// Going to wait counts as a move, as for a wait outside; waking does not, so a setter handing over waits for the guest to go on.
@@ -1572,7 +1592,7 @@ std::optional<uint32_t> NativeThreads::sleep_beside(std::optional<std::chrono::s
 		me->outside = true;
 		me->outside_endless = endless;
 		me->state = GuestThread::State::waiting;
-		me->waits.fetch_add(1, std::memory_order_release);
+		me->begin_wait();
 	}
 	moved();
 	uint32_t result = raven_wait_interrupted;
@@ -1835,8 +1855,9 @@ int NativeThreads::park(pid_t task, std::chrono::steady_clock::time_point limit,
 	// than most calls. It is kept for a few microseconds only, and only while no other thread waits for it.
 	if (block) {
 		const uint32_t *const stop = agent::stop_word(task);
+		const unsigned most = spin::rounds(256);
 		unsigned looks = 0;
-		for (; looks < 256 && !lined.load(std::memory_order_relaxed); ++looks) {
+		for (; looks < most && !lined.load(std::memory_order_relaxed); ++looks) {
 			if (__atomic_load_n(&block[0], __ATOMIC_ACQUIRE)) {
 				// One that needs nothing of the runtime is answered here and the guest goes on; one that has to block parks first.
 				beside_wanted = false;
@@ -1856,7 +1877,7 @@ int NativeThreads::park(pid_t task, std::chrono::steady_clock::time_point limit,
 				break;
 			__builtin_ia32_pause();
 		}
-		if (looks == 256 && stop && __atomic_load_n(stop, __ATOMIC_ACQUIRE) == agent::posted)
+		if (looks == most && stop && __atomic_load_n(stop, __ATOMIC_ACQUIRE) == agent::posted)
 			late_stops.fetch_add(1, std::memory_order_relaxed);
 	}
 	{
@@ -2001,6 +2022,22 @@ void NativeThreads::end_host(GuestThread &thread)
 	}
 }
 
+void GuestThread::begin_wait()
+{
+	waits.fetch_add(1);
+	if (watched.load())
+		::syscall(SYS_futex, &waits, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+}
+
+void GuestThread::watch_waits(uint64_t seen, std::chrono::microseconds longest)
+{
+	static_assert(sizeof waits == sizeof(uint64_t) && std::endian::native == std::endian::little);
+	const timespec limit{0, std::chrono::nanoseconds(longest).count()};
+	watched.fetch_add(1);
+	::syscall(SYS_futex, &waits, FUTEX_WAIT_PRIVATE, uint32_t(seen), &limit, nullptr, 0);
+	watched.fetch_sub(1);
+}
+
 void NativeThreads::host_main(GuestThread &thread)
 {
 	thread.host_tid = pid_t(::gettid());
@@ -2019,8 +2056,9 @@ void NativeThreads::host_main(GuestThread &thread)
 	// On Windows a new thread takes a while to start, and the thread that made it goes on meanwhile: libraries count on it (DXVK's
 	// queue starts its threads, then makes a lock and a condition variable, and only then sets the time-out they read first). Every
 	// call costs more here, so the new thread first lets its maker go on until it waits, or until it came back to the runtime and has
-	// run on its own for a while since (as one that ended has), and no longer than a time slice in all. The look takes no lock and comes
-	// less often as it goes on: a program that starts hundreds of threads in a row has as many looking, and its maker needs the gate.
+	// run on its own for a while since (as one that ended has), and no longer than a time slice in all. Its wait wakes
+	// this thread at once. The rest is looked at without a lock, and less often as it goes on: a program that starts hundreds of threads in
+	// a row has as many looking, and its maker needs the gate.
 	if (const auto by = std::exchange(thread.started_by, nullptr); by) {
 		constexpr int64_t alone = 300000;
 		const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
@@ -2031,7 +2069,7 @@ void NativeThreads::host_main(GuestThread &thread)
 		};
 		for (auto pause = std::chrono::microseconds(50); !made_away() && std::chrono::steady_clock::now() < limit;
 			pause = std::min(pause * 2, std::chrono::microseconds(400)))
-			std::this_thread::sleep_for(pause);
+			by->watch_waits(thread.started_waits, pause);
 	}
 	thread.starting.store(false, std::memory_order_release);
 	if (adopted) {
@@ -2157,7 +2195,8 @@ void NativeThreads::admin_main()
 		}
 		enter(admin);
 		try {
-			if (process.gone())
+			// The end of the process has gone through every thread by then: one a due timer or a wait started now would never be told to leave.
+			if (process.gone() || tearing_down)
 				throw ThreadExit{0};
 			admin_sources.clear();
 			serve();
@@ -2370,7 +2409,7 @@ uint32_t NativeThreads::wait_outside(const std::function<uint32_t(std::optional<
 	me.state = GuestThread::State::waiting;
 	me.waiting_in = api_in_progress;
 	me.waiting_since = std::chrono::steady_clock::now();
-	me.waits.fetch_add(1, std::memory_order_release);
+	me.begin_wait();
 	{
 		std::lock_guard lock(gate);
 		me.outside = true;

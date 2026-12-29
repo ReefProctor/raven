@@ -95,6 +95,25 @@ void NativeRegistry::register_shell_classes(const value_store &store)
 		{u"{DB05EA35-0329-4D4B-A53A-6DEAD03D3852}", u"xaudio2_7.dll", u"XAudio2Debug"},
 		{u"{CAC1105F-619B-4D04-831A-44E1CBF12D57}", u"xaudio2_7.dll", u"AudioVolumeMeter"},
 		{u"{6A93130E-1D53-41D1-A9CF-E758800BB179}", u"xaudio2_7.dll", u"AudioReverb"},
+		{u"{0AA000AA-F404-11D9-BD7A-0010DC4F8F81}", u"xactengine2_0.dll", u"XACT Engine"},
+		{u"{1F1B577E-5E5A-4E8A-BA73-C657EA8E8598}", u"xactengine2_1.dll", u"XACT Engine"},
+		{u"{C60FAE90-4183-4A3F-B2F7-AC1DC49B0E5C}", u"xactengine2_2.dll", u"XACT Engine"},
+		{u"{1138472B-D187-44E9-81F2-AE1B0E7785F1}", u"xactengine2_3.dll", u"XACT Engine"},
+		{u"{BC3E0FC6-2E0D-4C45-BC61-D9C328319BD8}", u"xactengine2_4.dll", u"XACT Engine"},
+		{u"{54B68BC7-3A45-416B-A8C9-19BF19EC1DF5}", u"xactengine2_5.dll", u"XACT Engine"},
+		{u"{3A2495CE-31D0-435B-8CCF-E9F0843FD960}", u"xactengine2_6.dll", u"XACT Engine"},
+		{u"{CD0D66EC-8057-43F5-ACBD-66DFB36FD78C}", u"xactengine2_7.dll", u"XACT Engine"},
+		{u"{77C56BF4-18A1-42B0-88AF-5072CE814949}", u"xactengine2_8.dll", u"XACT Engine"},
+		{u"{343E68E6-8F82-4A8D-A2DA-6E9A944B378C}", u"xactengine2_9.dll", u"XACT Engine"},
+		{u"{65D822A4-4799-42C6-9B18-D26CF66DD320}", u"xactengine2_10.dll", u"XACT Engine"},
+		{u"{3B80EE2A-B0F5-4780-9E30-90CB39685B03}", u"xactengine3_0.dll", u"XACT Engine"},
+		{u"{962F5027-99BE-4692-A468-85802CF8DE61}", u"xactengine3_1.dll", u"XACT Engine"},
+		{u"{D3332F02-3DD0-4DE9-9AEC-20D85C4111B6}", u"xactengine3_2.dll", u"XACT Engine"},
+		{u"{94C1AFFA-66E7-4961-9521-CFDEF3128D4F}", u"xactengine3_3.dll", u"XACT Engine"},
+		{u"{0977D092-2D95-4E43-8D42-9DDCC2545ED5}", u"xactengine3_4.dll", u"XACT Engine"},
+		{u"{074B110F-7F58-4743-AEA5-12F15B5074ED}", u"xactengine3_5.dll", u"XACT Engine"},
+		{u"{248D8A3B-6256-44D3-A018-2AC96C459F47}", u"xactengine3_6.dll", u"XACT Engine"},
+		{u"{BCC782BC-6492-4C22-8C35-F5D72FE73C6E}", u"xactengine3_7.dll", u"XACT Engine"},
 	};
 	for (const auto &[clsid, library, title] : classes)
 		for (const std::u16string view : {u"", u"Wow6432Node\\"}) {
@@ -122,6 +141,22 @@ void NativeRegistry::register_shell_classes(const value_store &store)
 	}
 	describe(store, u"WinHttp.WinHttpRequest.5.1", {{u"", u"WinHttpRequest Component version 5.1"}});
 	describe(store, u"WinHttp.WinHttpRequest.5.1\\CLSID", {{u"", u"{2087C2F4-2CEF-4953-A8AB-66779B670495}"}});
+	// The font and the picture that controls keep as objects.
+	static constexpr struct {
+		const char16_t *clsid, *name, *title;
+	} ole_objects[] = {{u"{0BE35203-8F91-11CE-9DE3-00AA004BB851}", u"StdFont", u"Standard Font"},
+		{u"{0BE35204-8F91-11CE-9DE3-00AA004BB851}", u"StdPicture", u"Standard Picture"}};
+	for (const auto &[clsid, name, title] : ole_objects) {
+		for (const std::u16string view : {u"", u"Wow6432Node\\"}) {
+			const auto path = view + u"CLSID\\" + clsid;
+			describe(store, path, {{u"", title}});
+			describe(store, path + u"\\InprocServer32", {{u"", view.empty() ? u"C:\\Windows\\System32\\oleaut32.dll" : u"C:\\Windows\\SysWOW64\\oleaut32.dll"},
+				{u"ThreadingModel", u"Both"}});
+			describe(store, path + u"\\ProgID", {{u"", name}});
+		}
+		describe(store, name, {{u"", title}});
+		describe(store, std::u16string(name) + u"\\CLSID", {{u"", clsid}});
+	}
 	static constexpr std::pair<const char16_t *, const char16_t *> schemes[] = {{u"http", u"{79EAC9E2-BAF9-11CE-8C82-00AA004BA90B}"},
 		{u"ftp", u"{79EAC9E3-BAF9-11CE-8C82-00AA004BA90B}"}, {u"https", u"{79EAC9E5-BAF9-11CE-8C82-00AA004BA90B}"},
 		{u"mk", u"{79EAC9E6-BAF9-11CE-8C82-00AA004BA90B}"}, {u"file", u"{79EAC9E7-BAF9-11CE-8C82-00AA004BA90B}"},

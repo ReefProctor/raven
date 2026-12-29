@@ -1,0 +1,201 @@
+name: Benchmark
+
+# Raven, Wine and Soda on the same programs: the published nightly, the newest Wine Fedora has and the newest Soda. The nightly calls it once
+# it is published. Wine's own daily build is made without the kernel's ntsync, which would count against Wine. The figures show where the runtimes stand and never gate anything.
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      repeats:
+        description: Trials of each workload
+        default: "5"
+      run:
+        description: CI run to take Raven from (the nightly when empty)
+        default: ""
+
+permissions:
+  actions: read # Raven's build and the figures of the nights before come from other runs.
+  contents: read
+
+concurrency:
+  group: benchmark-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # One job takes the runtimes, so every group measures the same three.
+  runtimes:
+    name: Take the runtimes
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    container:
+      image: fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
+    steps:
+      - name: Install packages
+        run: |
+          dnf install -y --setopt=install_weak_deps=False git python3 gh make patch xz zstd bsdtar mingw64-gcc
+          git config --global --add safe.directory "*"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download Raven and Soda
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SODA: bottlesdevs/wine
+          RUN: ${{ inputs.run }}
+          COMPONENTS: /opt/ci/components
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /opt/ci/raven /opt/ci/soda /opt/ci/download
+          if [ -n "${RUN}" ]; then
+            gh run download "${RUN}" --repo "${GITHUB_REPOSITORY}" --name build --dir /opt/ci/download
+            zstd -d -q -c /opt/ci/download/build.tar.zst | tar -C /opt/ci -xf -
+            for part in graphics text; do
+              gh run download "${RUN}" --repo "${GITHUB_REPOSITORY}" --name "component-${part}" --dir /opt/ci/archives
+            done
+            .github/scripts/components.sh unpack
+            python3 scripts/package-native.py copy --source "${PWD}" --build /opt/ci/build --output /opt/ci/raven
+            raven=$(gh run view "${RUN}" --repo "${GITHUB_REPOSITORY}" --json headSha,createdAt --jq '"\(.headSha[:7]), \(.createdAt[:10])"')
+          fi
+          cd /opt/ci/download
+          if [ -z "${RUN}" ]; then
+            gh release download nightly --repo "${GITHUB_REPOSITORY}" --pattern raven-nightly-linux-x86_64.tar.gz
+            tar -xzf raven-nightly-linux-x86_64.tar.gz -C /opt/ci/raven
+            raven=$(gh release view nightly --repo "${GITHUB_REPOSITORY}" --json name,publishedAt --jq '"\(.name), \(.publishedAt[:10])"')
+          fi
+          tag=$(gh release list --repo "${SODA}" --exclude-drafts --limit 30 --json tagName --jq '[.[].tagName | select(startswith("soda-"))][0]')
+          gh release download "${tag}" --repo "${SODA}" --pattern "${tag}-x86_64.tar.xz" --pattern SHA256SUMS
+          sha256sum --check --ignore-missing SHA256SUMS
+          tar -xJf "${tag}-x86_64.tar.xz" -C /opt/ci/soda --strip-components=1
+          python3 -c 'import json, sys; print(json.dumps(dict(zip(("raven", "soda"), sys.argv[1:]))))' \
+            "${raven}" "${tag}" | tee /opt/ci/versions.json
+
+      - name: Build and download the programs
+        run: python3 scripts/provision-benchmark.py --output /opt/ci/programs --direct3d /opt/ci/raven/runtime
+
+      - name: Pack
+        run: tar -C /opt/ci -cf - raven soda programs | zstd -q -T0 -o /opt/ci/runtimes.tar.zst
+
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-runtimes
+          path: /opt/ci/runtimes.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+      - name: Upload the versions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-versions
+          path: /opt/ci/versions.json
+          retention-days: 90
+
+  measure:
+    name: Measure (${{ matrix.group }})
+    needs: runtimes
+    runs-on: ubuntu-26.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [programs, calls, graphics, applications]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Current distributions have the kernel's NT synchronization objects, which all three runtimes use when they are there.
+      - name: Open /dev/ntsync
+        run: |
+          sudo modprobe ntsync
+          sudo chmod 0666 /dev/ntsync
+
+      - name: Download the runtimes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: benchmark-runtimes
+          path: ${{ runner.temp }}/ci
+
+      - name: Measure
+        env:
+          GROUP: ${{ matrix.group }}
+          REPEATS: ${{ inputs.repeats || '5' }}
+        run: |
+          # Exit code 125 is Docker's own, as when the registry does not answer: the container did not start.
+          for pause in 10 30 60 120 0; do
+            status=0
+            docker run --rm --device /dev/ntsync --cap-add SYS_PTRACE --security-opt seccomp=unconfined --shm-size 2g \
+              -v "${GITHUB_WORKSPACE}:/source" -v "${RUNNER_TEMP}/ci:/opt/ci" -w /source \
+              -e XDG_RUNTIME_DIR=/run/ci-runtime -e RAVEN_TEST_RUNTIME=/run/ci-runtime \
+              fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c \
+              .github/scripts/benchmark-group.sh "${GROUP}" "${REPEATS}" || status=$?
+            if [ $status != 125 ] || [ $pause = 0 ]; then exit $status; fi
+            sleep $pause
+          done
+
+      - name: Upload the figures
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-result-${{ matrix.group }}
+          path: ${{ runner.temp }}/ci/result-${{ matrix.group }}.json
+          retention-days: 90
+
+  report:
+    name: Compare
+    needs: [runtimes, measure]
+    if: always() && needs.runtimes.result == 'success'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      actions: read # the figures of the nights before
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the figures
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: benchmark-result-*
+          path: ${{ runner.temp }}/results
+
+      - name: Download the versions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: benchmark-versions
+          path: ${{ runner.temp }}/versions
+
+      # Each night hands the history to the next one; only main's counts.
+      - name: Take the history
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          id=$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=benchmark-history&per_page=100" \
+            --jq '[.artifacts[] | select(.workflow_run.head_branch == "main" and (.expired | not))] | sort_by(.created_at) | last | .id // empty')
+          if [ -n "${id}" ]; then
+            gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}/zip" > "${RUNNER_TEMP}/history.zip"
+            unzip -q "${RUNNER_TEMP}/history.zip" history.json -d "${RUNNER_TEMP}"
+          fi
+
+      - name: Put them together
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/benchmark-report.py "${RUNNER_TEMP}/results" "${RUNNER_TEMP}/versions/versions.json" "${RUNNER_TEMP}/history.json" |
+            tee -a "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload the history
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-history
+          path: ${{ runner.temp }}/history.json
+          retention-days: 90

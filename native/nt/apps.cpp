@@ -1,5 +1,6 @@
 #include "apps.h"
 
+#include "pe/in_parallel.h"
 #include "registry.h"
 #include "text.h"
 
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <functional>
 #include <stdexcept>
 #include <fstream>
 #include <map>
@@ -191,7 +193,51 @@ std::optional<InstalledApp> identity_of(const std::filesystem::path &prefix, con
 	return app;
 }
 
-InstalledApp record_installation(const std::filesystem::path &prefix, const std::filesystem::path &snapshot, std::string_view name)
+namespace {
+
+// Each entry of the drives of a tree by its path in the tree; a visitor that answers false keeps out of the folder it was given.
+void each_in_drives(const std::filesystem::path &root, const std::function<bool(const std::filesystem::directory_entry &, std::string)> &visit)
+{
+	std::error_code error;
+	for (const auto &drive : std::filesystem::directory_iterator(root, error)) {
+		if (!drive.is_directory(error) || !drive.path().filename().string().starts_with("drive_"))
+			continue;
+		for (auto walk = std::filesystem::recursive_directory_iterator(drive.path(), std::filesystem::directory_options::skip_permission_denied);
+			walk != std::filesystem::recursive_directory_iterator(); ++walk) {
+			const auto &path = walk->path().native();
+			if (!visit(*walk, path.substr(path.find_first_not_of('/', root.native().size()))))
+				walk.disable_recursion_pending();
+		}
+	}
+}
+
+std::optional<InstallationRecord::Held> look(const std::filesystem::path &path)
+{
+	struct stat status{};
+	if (::stat(path.c_str(), &status) || !(S_ISDIR(status.st_mode) || S_ISREG(status.st_mode)))
+		return std::nullopt;
+	if (S_ISDIR(status.st_mode))
+		return InstallationRecord::Held{true, 0, {}};
+	return InstallationRecord::Held{false, status.st_size, {status.st_mtim.tv_sec, status.st_mtim.tv_nsec}};
+}
+
+}
+
+InstallationRecord::InstallationRecord(std::filesystem::path prefix, const std::filesystem::path &snapshot) : prefix(std::move(prefix))
+{
+	auto reading = beside([file = this->prefix / "registry.dat"] { return NativeRegistry::read(file); });
+	each_in_drives(snapshot, [&](const std::filesystem::directory_entry &entry, std::string path) {
+		if (const auto found = look(entry.path()))
+			held.emplace(std::move(path), *found);
+		return true;
+	});
+	earlier = NativeRegistry::read(snapshot / "registry.dat");
+	now = reading.get();
+}
+
+InstallationRecord::~InstallationRecord() = default;
+
+InstalledApp InstallationRecord::finish(std::string_view name)
 {
 	const auto store = apps_directory(prefix);
 	std::filesystem::create_directories(store);
@@ -199,42 +245,29 @@ InstalledApp record_installation(const std::filesystem::path &prefix, const std:
 	InstalledApp app{safe_name(name), {}, {}, {}, {}};
 	for (int count = 2; std::filesystem::exists(store / app.id); ++count)
 		app.id = safe_name(name) + "~" + std::to_string(count);
+	auto comparing = beside([this] { return now->changes_since(*earlier); });
 	// The files: only the drives count, as the prefix's own records beside them change with every program that runs.
-	std::error_code error;
-	for (const auto &drive : std::filesystem::directory_iterator(prefix, error)) {
-		if (!drive.is_directory(error) || !drive.path().filename().string().starts_with("drive_"))
-			continue;
-		for (auto walk = std::filesystem::recursive_directory_iterator(drive.path(), std::filesystem::directory_options::skip_permission_denied);
-			walk != std::filesystem::recursive_directory_iterator(); ++walk) {
-			const auto relative = relative_text(walk->path(), prefix);
-			const auto before = snapshot / relative;
-			std::error_code missing;
-			if (walk->is_symlink(missing))
-				continue;
-			if (walk->is_directory(missing)) {
-				if (!std::filesystem::is_directory(before, missing)) {
-					app.folders.push_back(relative);
-					walk.disable_recursion_pending();
-				}
-			} else if (walk->is_regular_file(missing)) {
-				const bool same = std::filesystem::is_regular_file(before, missing) && std::filesystem::file_size(before, missing) == walk->file_size(missing) &&
-					std::filesystem::last_write_time(before, missing) == walk->last_write_time(missing);
-				if (!same)
-					app.files.push_back(relative);
-			}
+	each_in_drives(prefix, [&](const std::filesystem::directory_entry &entry, std::string path) {
+		std::error_code error;
+		if (entry.is_symlink(error))
+			return true;
+		const auto before = held.find(path);
+		if (entry.is_directory(error)) {
+			if (before != held.end() && before->second.folder)
+				return true;
+			app.folders.push_back(std::move(path));
+			return false;
 		}
-	}
+		if (const auto found = look(entry.path()); found && (before == held.end() || before->second != *found))
+			app.files.push_back(std::move(path));
+		return true;
+	});
 	// The registry: keys made, the topmost of each tree made, and keys whose values changed.
-	const auto earlier = NativeRegistry::digest(snapshot / "registry.dat");
-	const auto now = NativeRegistry::digest(prefix / "registry.dat");
-	for (const auto &[key, values] : now) {
-		const auto found = earlier.find(key);
-		if (found == earlier.end()) {
-			if (app.keys.empty() || !within_key(key, app.keys.back()))
-				app.keys.push_back(key);
-		} else if (found->second != values)
-			app.changed_keys.push_back(key);
-	}
+	auto changes = comparing.get();
+	for (auto &key : changes.made)
+		if (app.keys.empty() || !within_key(key, app.keys.back()))
+			app.keys.push_back(std::move(key));
+	app.changed_keys = std::move(changes.changed);
 	// An installation that changed nothing installed nothing.
 	if (app.folders.empty() && app.files.empty() && app.keys.empty() && app.changed_keys.empty()) {
 		app.id.clear();
@@ -340,6 +373,7 @@ void AppLayer::read_made() const
 
 void AppLayer::claim(std::string_view relative) const
 {
+	const std::lock_guard guarded(guard);
 	if (!active() || owns(relative))
 		return;
 	const auto file = layer.parent_path() / (owner.id + ".made");
@@ -356,6 +390,7 @@ void AppLayer::claim(std::string_view relative) const
 
 void AppLayer::claim_key(std::u16string_view folded) const
 {
+	const std::lock_guard guarded(guard);
 	if (!active() || owns_key(folded))
 		return;
 	const auto file = layer.parent_path() / (owner.id + ".made");
@@ -374,6 +409,7 @@ bool AppLayer::owns(std::string_view relative) const
 {
 	if (!active())
 		return true;
+	const std::lock_guard guarded(guard);
 	for (const auto &folder : owner.folders)
 		if (within(relative, folder))
 			return true;
@@ -405,6 +441,7 @@ bool AppLayer::owns_key(std::u16string_view folded) const
 {
 	if (!active())
 		return true;
+	const std::lock_guard guarded(guard);
 	for (const auto &key : owner.keys)
 		if (within_key(folded, key))
 			return true;
@@ -470,6 +507,7 @@ bool AppLayer::deleted(std::string_view relative) const
 {
 	if (!active())
 		return false;
+	const std::lock_guard guarded(guard);
 	read_deleted();
 	if (removed.empty())
 		return false;
@@ -479,8 +517,17 @@ bool AppLayer::deleted(std::string_view relative) const
 	return false;
 }
 
+bool AppLayer::any_deleted() const
+{
+	const std::lock_guard guarded(guard);
+	if (active())
+		read_deleted();
+	return !removed.empty();
+}
+
 void AppLayer::mark_deleted(std::string_view relative, bool value) const
 {
+	const std::lock_guard guarded(guard);
 	read_deleted();
 	const auto text = lower(relative);
 	const bool present = std::find(removed.begin(), removed.end(), text) != removed.end();

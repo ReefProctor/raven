@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <sstream>
 #include <vector>
 #include <mutex>
@@ -55,7 +56,7 @@ const std::filesystem::path &window_directory()
 	return directory;
 }
 
-// The records of the windows themselves (.window, .traits) live in a directory of their own inside it: a watch of the directory sees
+// The records of the windows themselves (.window) live in a directory of their own inside it: a watch of the directory sees
 // only what the processes send and post each other and the pixels they draw, not each window a process makes, moves or retitles.
 const std::filesystem::path &window_records()
 {
@@ -95,6 +96,9 @@ static void sweep_windows(const std::filesystem::path &directory, const std::fil
 			continue;
 		std::ifstream input(path);
 		long owner = 0;
+		// One still empty belongs to a window that is being made.
+		if (input.peek() == std::ifstream::traits_type::eof())
+			continue;
 		if ((input >> owner) && owner > 0 && !(::kill(pid_t(owner), 0) != 0 && errno == ESRCH))
 			continue;
 		stale.push_back(path);
@@ -135,36 +139,76 @@ struct LockedWrites {
 	}
 };
 LockedWrites locked_writes;
+
+// A window's record: the owner and the client size in the first line, then its traits once they are known.
+struct WindowRecord {
+	std::string size, traits;
+	// The file as it was last written: a window is given the same traits again and again while it is made and shown.
+	std::string written;
+};
+std::mutex written_lock;
+// Never destroyed: a thread still at work while the process ends may close a window.
+std::map<uint64_t, WindowRecord> &window_record = *new std::map<uint64_t, WindowRecord>;
+
+bool write_whole(const std::string &path, int flags, const std::string &text)
+{
+	const int descriptor = ::open(path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | flags, 0644);
+	if (descriptor < 0)
+		return false;
+	const bool whole = ::write(descriptor, text.data(), text.size()) == ssize_t(text.size());
+	return ::close(descriptor) == 0 && whole;
 }
 
-void publish_window(uint64_t window, uint32_t width, uint32_t height)
+// Under written_lock. The first record is written in place, as nothing knows the window yet and an empty file names none; a later one
+// takes the place of the file whole.
+void write_record(uint64_t window, WindowRecord &record)
+{
+	const auto text = record.size + record.traits;
+	if (record.size.empty() || record.written == text)
+		return;
+	const auto path = (window_records() / (window_name(window) + ".window")).string();
+	bool done = record.written.empty() && write_whole(path, O_EXCL, text);
+	if (!done) {
+		const auto temporary = path + '.' + std::to_string(::getpid());
+		done = write_whole(temporary, O_TRUNC, text) && ::rename(temporary.c_str(), path.c_str()) == 0;
+	}
+	// What could not be written is tried again with the next change.
+	record.written = done ? text : std::string();
+}
+
+std::string traits_text(const ForeignWindowTraits &traits)
+{
+	return std::to_string(traits.style) + ' ' + std::to_string(traits.ex_style) + ' ' + std::to_string(traits.parent) +
+		(traits.visible ? " 1\n" : " 0\n") + traits.class_name + '\n' + traits.title;
+}
+}
+
+void publish_window(uint64_t window, uint32_t width, uint32_t height, const ForeignWindowTraits *traits)
 {
 	locked_writes.note();
 	// The windows of the runtime's control panel and file dialog are not shown to other programs: none can find them, send them a message
 	// or draw into them.
 	if (sandbox().trusted())
 		return;
-	const auto &directory = window_records();
 	static std::once_flag swept;
-	std::call_once(swept, [&] { sweep_windows(window_directory(), directory); });
-	const auto final_path = directory / (window_name(window) + ".window");
-	const auto temporary = directory / (window_name(window) + ".window." + std::to_string(::getpid()));
-	{
-		std::ofstream output(temporary, std::ios::trunc);
-		output << ::getpid() << ' ' << width << ' ' << height << '\n';
-	}
-	std::error_code error;
-	std::filesystem::rename(temporary, final_path, error);
+	std::call_once(swept, [] { sweep_windows(window_directory(), window_records()); });
+	const std::lock_guard guard(written_lock);
+	auto &record = window_record[window];
+	record.size = std::to_string(::getpid()) + ' ' + std::to_string(width) + ' ' + std::to_string(height) + '\n';
+	if (traits)
+		record.traits = traits_text(*traits);
+	write_record(window, record);
 }
 
 void withdraw_window(uint64_t window)
 {
 	locked_writes.note();
+	const std::lock_guard guard(written_lock);
+	window_record.erase(window);
 	std::error_code error;
 	std::filesystem::remove(window_records() / (window_name(window) + ".window"), error);
 	std::filesystem::remove(window_directory() / (window_name(window) + ".pixels"), error);
 	std::filesystem::remove(window_directory() / (window_name(window) + ".drawing"), error);
-	std::filesystem::remove(window_records() / (window_name(window) + ".traits"), error);
 }
 
 void publish_window_traits(uint64_t window, const ForeignWindowTraits &traits)
@@ -172,16 +216,10 @@ void publish_window_traits(uint64_t window, const ForeignWindowTraits &traits)
 	locked_writes.note();
 	if (sandbox().trusted())
 		return;
-	const auto &directory = window_records();
-	const auto final_path = directory / (window_name(window) + ".traits");
-	const auto temporary = directory / (window_name(window) + ".traits." + std::to_string(::getpid()));
-	{
-		std::ofstream output(temporary, std::ios::trunc);
-		output << traits.style << ' ' << traits.ex_style << ' ' << traits.parent << ' ' << (traits.visible ? 1 : 0) << '\n' << traits.class_name << '\n'
-			<< traits.title;
-	}
-	std::error_code error;
-	std::filesystem::rename(temporary, final_path, error);
+	const std::lock_guard guard(written_lock);
+	auto &record = window_record[window];
+	record.traits = traits_text(traits);
+	write_record(window, record);
 }
 
 struct ForeignRecord {
@@ -212,10 +250,11 @@ std::optional<ForeignWindowTraits> foreign_window_traits(uint64_t window)
 {
 	if (!foreign_record(window))
 		return std::nullopt;
-	std::ifstream input(window_records() / (window_name(window) + ".traits"));
+	std::ifstream input(window_records() / (window_name(window) + ".window"));
 	ForeignWindowTraits traits;
 	std::string first;
-	if (!std::getline(input, first))
+	// The traits follow the line with the owner and the size.
+	if (!std::getline(input, first) || !std::getline(input, first))
 		return std::nullopt;
 	std::istringstream fields(first);
 	int visible = 0;
@@ -300,29 +339,43 @@ std::vector<std::pair<uint64_t, uint32_t>> foreign_messages_waiting(const std::f
 	return waiting;
 }
 
-std::optional<uint64_t> send_foreign_message(uint64_t window, uint32_t message, uint64_t wparam, uint64_t lparam, const std::vector<uint8_t> &data,
-	std::chrono::milliseconds timeout, const std::function<void()> &meanwhile)
+// Leaves a message for the owner of a window in a file of its own, whose name without the extension comes back; empty when it cannot be
+// left. The owner answers it when `answered` says that the sender waits.
+static std::filesystem::path leave_sent_message(uint64_t window, uint32_t message, uint64_t wparam, uint64_t lparam, const std::vector<uint8_t> &data, bool answered)
 {
 	if (!foreign_record(window))
-		return std::nullopt;
+		return {};
 	static std::atomic<uint64_t> sequence{0};
 	char name[64];
 	std::snprintf(name, sizeof(name), "%s.%08x.%016llx", window_name(window).c_str(), unsigned(::getpid()),
 		static_cast<unsigned long long>(sequence++));
-	const auto request = window_directory() / (std::string(name) + ".send");
-	const auto temporary = window_directory() / (std::string(name) + ".sending");
-	const auto reply = window_directory() / (std::string(name) + ".reply");
+	const auto stem = window_directory() / name;
+	const auto temporary = std::filesystem::path(stem.string() + ".sending");
 	{
 		std::ofstream output(temporary, std::ios::trunc | std::ios::binary);
-		output << message << ' ' << wparam << ' ' << lparam << ' ' << data.size() << '\n';
+		output << message << ' ' << wparam << ' ' << lparam << ' ' << answered << ' ' << data.size() << '\n';
 		output.write(reinterpret_cast<const char *>(data.data()), std::streamsize(data.size()));
 		if (!output)
-			return std::nullopt;
+			return {};
 	}
 	std::error_code error;
-	std::filesystem::rename(temporary, request, error);
-	if (error)
+	std::filesystem::rename(temporary, std::filesystem::path(stem.string() + ".send"), error);
+	return error ? std::filesystem::path{} : stem;
+}
+
+bool notify_foreign_message(uint64_t window, uint32_t message, uint64_t wparam, uint64_t lparam)
+{
+	return !leave_sent_message(window, message, wparam, lparam, {}, false).empty();
+}
+
+std::optional<uint64_t> send_foreign_message(uint64_t window, uint32_t message, uint64_t wparam, uint64_t lparam, const std::vector<uint8_t> &data,
+	std::chrono::milliseconds timeout, const std::function<void()> &meanwhile)
+{
+	const auto stem = leave_sent_message(window, message, wparam, lparam, data, true);
+	if (stem.empty())
 		return std::nullopt;
+	const auto request = std::filesystem::path(stem.string() + ".send"), reply = std::filesystem::path(stem.string() + ".reply");
+	std::error_code error;
 	// The owner answers from its message loop; this thread looks for the answer until the time is up or the owner is gone.
 	const auto deadline = std::chrono::steady_clock::now() + timeout;
 	for (unsigned round = 0;; ++round) {
@@ -345,7 +398,7 @@ std::optional<uint64_t> send_foreign_message(uint64_t window, uint32_t message, 
 }
 
 void take_foreign_sends(const std::function<bool(uint64_t)> &owned,
-	const std::function<uint64_t(uint64_t, uint32_t, uint64_t, uint64_t, const std::vector<uint8_t> &)> &use)
+	const std::function<uint64_t(uint64_t, uint32_t, uint64_t, uint64_t, const std::vector<uint8_t> &, bool)> &use)
 {
 	std::vector<std::filesystem::path> sent;
 	std::error_code error;
@@ -362,7 +415,8 @@ void take_foreign_sends(const std::function<bool(uint64_t)> &owned,
 		std::ifstream input(path, std::ios::binary);
 		uint32_t message = 0;
 		uint64_t wparam = 0, lparam = 0, size = 0;
-		if (!(input >> message >> wparam >> lparam >> size) || size > (64U << 20)) {
+		bool answered = true;
+		if (!(input >> message >> wparam >> lparam >> answered >> size) || size > (64U << 20)) {
 			std::filesystem::remove(path, error);
 			continue;
 		}
@@ -375,7 +429,9 @@ void take_foreign_sends(const std::function<bool(uint64_t)> &owned,
 		std::filesystem::remove(path, error);
 		if (error || !complete)
 			continue;
-		const auto result = use(window, message, wparam, lparam, data);
+		const auto result = use(window, message, wparam, lparam, data, answered);
+		if (!answered)
+			continue;
 		const auto stem = std::filesystem::path(path).replace_extension("");
 		const auto temporary = std::filesystem::path(stem.string() + ".replying");
 		{

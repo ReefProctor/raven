@@ -13,6 +13,7 @@ import re
 import sys
 
 PROTOTYPE = re.compile(r"VKAPI_ATTR\s+(.+?)\s+VKAPI_CALL\s+(vk\w+)\s*\((.*?)\);", re.S)
+EXTENSION = re.compile(r'^#define\s+VK_\w+_EXTENSION_NAME\s+"(VK_\w+)"', re.M)
 # Written by hand in the library (graphics/vulkan_inprocess*.c): what they answer differs from what the driver would.
 HAND = {
     "vkGetInstanceProcAddr", "vkGetDeviceProcAddr",
@@ -25,6 +26,11 @@ HAND = {
     "vkQueuePresentKHR", "vkGetDeviceGroupPresentCapabilitiesKHR",
     "vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceProperties2KHR",
     "vkCreateImage", "vkBindImageMemory2", "vkBindImageMemory2KHR",
+    "vkAllocateMemory", "vkFreeMemory", "vkCreateBuffer",
+    "vkGetPhysicalDeviceImageFormatProperties2", "vkGetPhysicalDeviceImageFormatProperties2KHR",
+    "vkGetPhysicalDeviceExternalBufferProperties", "vkGetPhysicalDeviceExternalBufferPropertiesKHR",
+    "vkGetDeviceImageMemoryRequirements", "vkGetDeviceImageMemoryRequirementsKHR",
+    "vkGetDeviceBufferMemoryRequirements", "vkGetDeviceBufferMemoryRequirementsKHR",
 }
 
 
@@ -52,6 +58,11 @@ def main():
     out.append(f"#define RAVEN_VK_COMMANDS {len(names)}")
     out.append("const char *const command_names[RAVEN_VK_COMMANDS] = {")
     out += [f'\t"{name}",' for name in names]
+    out.append("};")
+    extensions = sorted(set(EXTENSION.findall(header)))
+    out.append(f"const size_t known_extension_count = {len(extensions)};")
+    out.append("const char *const known_extensions[] = {")
+    out += [f'\t"{name}",' for name in extensions]
     out.append("};")
     out.append("void *driver[RAVEN_VK_COMMANDS];")
     out.append("unsigned char exported[RAVEN_VK_COMMANDS];")
@@ -91,6 +102,13 @@ def main():
         locked = params and params[0][0] == "VkQueue queue"
         if locked:
             out.append("\tqueue_lock(r->queue);")
+        # A blit asks for the filter it needs (graphics/blit_filter.h).
+        if name == "vkCmdBlitImage":
+            out.append("\tr->filter = raven_blit_filter(r->filter, r->regionCount, r->pRegions);")
+        if name in ("vkCmdBlitImage2", "vkCmdBlitImage2KHR"):
+            out.append("\tVkBlitImageInfo2 blit = *r->pBlitImageInfo;")
+            out.append("\tblit.filter = raven_blit_filter2(&blit);")
+            out.append("\tr->pBlitImageInfo = &blit;")
         out.append(f"\t{'r->result = ' if returns else ''}{call};")
         if locked:
             out.append("\tqueue_unlock(r->queue);")

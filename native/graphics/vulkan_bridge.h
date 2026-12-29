@@ -74,6 +74,9 @@ public:
 		HostPlatform platform = HostPlatform::wayland;
 		// The host display connection before any window is shown, for capability queries; optional.
 		std::function<void *()> display{};
+		// Images to show in the window's surface as they lie in memory (DesktopPresentation::shared_frames).
+		std::function<std::unique_ptr<SharedFrames>(const HostSurface &surface, std::span<const SharedFrame> images, uint32_t width,
+			uint32_t height, bool red_first)> frames = {};
 	};
 	void set_surface_source(SurfaceSource value) { surface_source = std::move(value); }
 

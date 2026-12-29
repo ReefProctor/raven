@@ -10,6 +10,7 @@
 #include <utility>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace raven {
 
@@ -47,12 +48,12 @@ public:
 	void set_last_error(uint32_t error);
 
 	std::vector<uint8_t> read(uint64_t address, size_t size) const;
+	void read_into(uint64_t address, void *into, size_t size) const;
 	void write(uint64_t address, std::span<const uint8_t> bytes) const;
 	template<typename T> T load(uint64_t address) const
 	{
-		const auto bytes = read(address, sizeof(T));
 		T value{};
-		std::memcpy(&value, bytes.data(), sizeof(T));
+		read_into(address, &value, sizeof(T));
 		return value;
 	}
 	template<typename T> void store(uint64_t address, T value) const
@@ -67,6 +68,8 @@ public:
 	// Zero-terminated guest strings; a string longer than limit characters faults the call.
 	std::u16string wide(uint64_t address, size_t limit = 32768) const;
 	std::string narrow(uint64_t address, size_t limit = 32768) const;
+	// A guest string with its length beside it, which may lack the zero.
+	std::u16string counted(uint64_t address, size_t length) const;
 	// Copies text and a terminator when capacity allows; returns the characters required without the terminator.
 	size_t put_wide(uint64_t address, std::u16string_view text, size_t capacity) const;
 	size_t put_narrow(uint64_t address, std::string_view text, size_t capacity) const;
@@ -77,8 +80,15 @@ public:
 	// Served beside the turn by a host thread that does not hold it: guest memory, and the last error in the block of the host thread's
 	// own guest thread, are read and written straight from the child (see ApiNeedsTurn).
 	bool alone = false;
+	// Leaves the call to the providers after the registry, as throwing ApiDeclined does but without the cost of a throw: for a handler
+	// that declines often, returns at once and is reached only from the registry.
+	void decline() { declined_call = true; }
+	bool declined() const { return declined_call; }
+	// Made by another call to be answered in its place: the registry looks at the first call alone, so this one cannot be left to it.
+	bool inner() const { return inner_call; }
 
 private:
+	bool declined_call = false, inner_call = false;
 	uint8_t *lent_at(uint64_t address, size_t size) const;
 	// How many of the bytes wanted at an address can be read at once: a loan ends where its bytes do.
 	size_t readable(uint64_t address, size_t wanted) const;
@@ -92,13 +102,30 @@ extern thread_local const char *api_in_progress;
 using ApiHandler = std::function<void(ApiCall &)>;
 
 // Name-keyed API handlers. The argument count is the number of words the handler may read.
+// The Windows error for a Linux one.
+uint32_t windows_error(int error);
+// The Windows error of a call whose handler threw: guest memory it does not own, a file system failure, a damaged structure that makes
+// a container refuse. Nothing for a failure of the runtime itself, which must stop the process.
+std::optional<uint32_t> call_failure(const std::exception &failure, std::string_view name);
+
 class ApiRegistry {
 public:
 	void add(std::string_view name, uint32_t arguments, ApiHandler handler);
+	// Makes room for so many calls at once.
+	void reserve(size_t calls) { entries.reserve(calls); }
 	// Puts a handler in front of the one there is, which it gets to answer through; with none, that leaves the call to the providers after
 	// the registry.
 	void wrap(std::string_view name, uint32_t arguments, std::function<void(ApiCall &, const ApiHandler &previous)> handler);
-	bool has(std::string_view name) const { return entries.contains(std::string(name)); }
+	// Handlers added at the first look for a name `named` says is one of theirs: a family of thousands that few programs call.
+	void later(bool (*named)(std::string_view name), std::function<void(ApiRegistry &)> fill);
+	struct Entry {
+		uint32_t arguments;
+		ApiHandler handler;
+		bool kernel = false, desktop = false;
+	};
+	bool has(std::string_view name) const { return entry(name); }
+	// What is registered under a name, null for nothing: it stays where it is as long as the registry.
+	const Entry *entry(std::string_view name) const;
 	// The handler and word count registered under a name, for adapters that reuse it.
 	std::optional<std::pair<uint32_t,ApiHandler>> find(std::string_view name) const;
 	// The handler under a name that one of the runtime's own calls answers through: a missing one is a mistake of the runtime.
@@ -116,12 +143,14 @@ public:
 	bool desktop(std::string_view name) const;
 
 private:
-	struct Entry {
-		uint32_t arguments;
-		ApiHandler handler;
-		bool kernel = false, desktop = false;
+	struct NameHash {
+		using is_transparent = void;
+		size_t operator()(std::string_view name) const { return std::hash<std::string_view>{}(name); }
 	};
-	std::map<std::string, Entry> entries;
+	// Every call of the program looks its name up here, some more than once.
+	std::unordered_map<std::string, Entry, NameHash, std::equal_to<>> entries;
+	struct Later;
+	std::shared_ptr<Later> late;
 	bool adding_kernel = false, adding_desktop = false;
 };
 

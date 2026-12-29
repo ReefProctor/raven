@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tarfile
 import time
@@ -51,11 +52,13 @@ def write_record(path, record):
 def runtime_paths(build):
     native = build / "native"
     files = [native / "raven", native / "raven-runtime", native / "raven-bootstrap"]
+    # The guest whose Vulkan calls run in its own process (see vulkan_inprocess_requested).
+    files += [native / name for name in ("raven-bootstrap-linux", "raven-vulkan-linux.so") if (native / name).exists()]
     names = """comctl32.dll raven-user32.dll raven-shell.dll raven-dwrite.dll raven-d2d1.dll
         raven-uianimation.dll ucrtbase.dll raven-rtl.dll raven-storage.dll
-        msi.dll cabinet.dll sxs.dll rpcrt4.dll msxml3.dll atl100.dll oleaut32.dll
+        msi.dll cabinet.dll sxs.dll rpcrt4.dll msxml3.dll atl100.dll atl.dll atl80.dll atl90.dll atl110.dll oleaut32.dll
         libjpeg.dll libtiff.dll propsys.dll mlang.dll windowscodecs.dll gdiplus.dll
-        urlmon.dll riched20.dll msftedit.dll msvfw32.dll advpack.dll mspatcha.dll vbscript.dll scrrun.dll wshom.ocx jscript.dll msado15.dll raven-html.dll mshtml.dll raven-setupapi.dll xmllite.dll winsqlite3.dll raven-web.dll raven-appx.dll raven-wmi.dll raven-ieframe.dll raven-webengine.dll raven-twinapi.dll dcomp.dll
+        urlmon.dll riched20.dll msftedit.dll msvfw32.dll advpack.dll mspatcha.dll vbscript.dll scrrun.dll wshom.ocx msscript.ocx jscript.dll msado15.dll raven-html.dll mshtml.dll raven-setupapi.dll xmllite.dll winsqlite3.dll raven-web.dll raven-appx.dll raven-wmi.dll raven-ieframe.dll raven-webengine.dll raven-twinapi.dll dcomp.dll
         coremessaging.dll icu.dll icuuc.dll icuin.dll bcp47langs.dll bcp47mrm.dll ninput.dll
         cmd.exe control.exe regedit.exe dism.exe fondue.exe msiexec.exe regsvr32.exe
         find.exe findstr.exe more.com sort.exe where.exe xcopy.exe attrib.exe cscript.exe wscript.exe hh.exe mshta.exe
@@ -72,14 +75,14 @@ def runtime_paths(build):
                   if line and not line.startswith("..") and (native / line).exists()]
     files += sorted((native / "WinMetadata").glob("*.winmd"))
     paths = {path.relative_to(native).as_posix(): path for path in files}
-    # Microsoft's code signing roots are not distributed: the runtime downloads them the first time it checks a signature. The 64-bit
-    # Direct3D libraries of DXVK and vkd3d-proton go beside the runtime, where it finds them for 64-bit programs.
+    # Microsoft's code signing roots are not distributed: the runtime downloads them the first time it checks a signature. The Direct3D
+    # libraries of DXVK and vkd3d-proton go beside the runtime, where it finds them, those for 32-bit programs in x86.
     cache = cache_values(build)
-    for key, names in (("RAVEN_DXVK_PE64_DIR", ("d3d8.dll", "d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll")),
-                       ("RAVEN_VKD3D_PE64_DIR", ("d3d12.dll", "d3d12core.dll"))):
-        directory = cache.get(key)
-        if directory and not directory.endswith("-NOTFOUND"):
-            paths.update({name: Path(directory) / name for name in names})
+    for kind, names in (("DXVK", ("d3d8.dll", "d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll")), ("VKD3D", ("d3d12.dll", "d3d12core.dll"))):
+        for width, folder in (("64", ""), ("32", "x86/")):
+            directory = cache.get(f"RAVEN_{kind}_PE{width}_DIR")
+            if directory and not directory.endswith("-NOTFOUND"):
+                paths.update({folder + name: Path(directory) / name for name in names})
     font_directory = cache.get("RAVEN_FONT_DIRECTORY")
     if font_directory and not font_directory.endswith("-NOTFOUND"):
         fonts = Path(font_directory)
@@ -92,6 +95,14 @@ def runtime_paths(build):
         if path.is_symlink() or not path.is_file():
             raise RuntimeError(f"runtime input must be a regular file: {path}")
     return paths
+
+
+def copy_runtime(build, output):
+    """Lays the runtime out as the bundle does, to run a build without packaging it."""
+    for name, path in runtime_paths(build).items():
+        target = output / "runtime" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(path, target)
 
 
 def runtime_files(build):
@@ -270,7 +281,7 @@ def bundle(source, build, output, source_output, test_report, materials_path):
 
 def main():
     parser = argparse.ArgumentParser(description="Record a native build and package its corresponding sources and licenses")
-    parser.add_argument("mode", choices=("prepare", "seal", "bundle"))
+    parser.add_argument("mode", choices=("prepare", "seal", "bundle", "copy"))
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--output", type=Path)
@@ -293,6 +304,10 @@ def main():
                 raise RuntimeError("runtime predates its source record; rebuild first")
             record = dict(inputs=inputs, binaries=runtime_files(build), finished=time.time())
             write_record(build / "native-distribution-build.json", record)
+        elif args.mode == "copy":
+            if not args.output:
+                raise RuntimeError("copy requires --output")
+            copy_runtime(build, args.output.resolve())
         else:
             if not args.output or not args.source_output or not args.test_report:
                 raise RuntimeError("bundle requires --output, --source-output and --test-report")

@@ -1,3 +1,4 @@
+#include "access_token.h"
 #include "hive_file.h"
 #include "kernel_context.h"
 #include "pe/resources.h"
@@ -82,9 +83,9 @@ uint32_t library_text(const std::filesystem::path &path, uint32_t number, std::u
 	const auto bytes = file_bytes(path);
 	try {
 		const PEImage image(bytes);
-		for (const auto &resource : image.resources()) {
-			const auto *type = std::get_if<uint32_t>(&resource.type), *name = std::get_if<uint32_t>(&resource.name);
-			if (!type || !name || *type != 6 || *name != (number >> 4) + 1)
+		for (const auto &resource : image.resources(6)) {
+			const auto *name = std::get_if<uint32_t>(&resource.name);
+			if (!name || *name != (number >> 4) + 1)
 				continue;
 			const auto table = image.file_span(resource.data_address, resource.size);
 			size_t at = 0;
@@ -127,6 +128,29 @@ void register_registry_tree_api(ApiRegistry &registry, KernelContext &context, N
 {
 	const bool wow64 = context.process.mode() == NativeMode::x86;
 	const auto loaded = std::make_shared<LoadedHives>();
+	// The views for 32-bit and 64-bit programs do not reflect each other since Windows 7.
+	registry.add("RegQueryReflectionKey", 2, [](ApiCall &call) {
+		if (!call[1]) {
+			call.ret(error_invalid_parameter);
+			return;
+		}
+		call.store<uint32_t>(call[1], 1);
+		call.ret(0);
+	});
+	for (const char *name : {"RegDisableReflectionKey", "RegEnableReflectionKey"})
+		registry.add(name, 1, [](ApiCall &call) { call.ret(0); });
+	// RegOpenUserClassesRoot(token, options, access, key): the one user's classes, over those of the machine.
+	registry.add("RegOpenUserClassesRoot", 4, [&hive, &context](ApiCall &call) {
+		if (!call[3] || call.u32(1) || !context.objects.object_as<AccessToken>(call[0])) {
+			call.ret(call[3] && !call.u32(1) ? 6 : error_invalid_parameter);
+			return;
+		}
+		uint64_t key = 0;
+		const auto status = hive.open(0x80000000ULL, u"", key);
+		if (!status)
+			call.store_pointer(call[3], key);
+		call.ret(status);
+	});
 	for (const bool wide : {true, false}) {
 		const std::string letter = wide ? "W" : "A";
 		const auto text = [wide](ApiCall &call, size_t index) {

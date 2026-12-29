@@ -268,7 +268,7 @@ void NativeWindows::place_window(uint64_t handle, DesktopRect outer, uint64_t in
 	uint32_t effective = flags;
 	uint64_t after = insert_after;
 	if (!(flags & swp_nosendchanging) && !foreign) {
-		const auto scratch = process.map_memory(4096, PROT_READ | PROT_WRITE);
+		const auto scratch = process.lend_memory(4096);
 		try {
 			std::vector<uint8_t> bytes(layout.size);
 			const auto store = [&](size_t at, uint64_t value, size_t width) { std::memcpy(bytes.data() + at, &value, width); };
@@ -282,7 +282,7 @@ void NativeWindows::place_window(uint64_t handle, DesktopRect outer, uint64_t in
 			process.write_memory(scratch, bytes);
 			send(handle, 0x46, 0, scratch);
 			if (!std::as_const(objects).window(handle)) {
-				process.unmap_memory(scratch);
+				process.return_memory(scratch);
 				return;
 			}
 			const auto changed = process.read_memory(scratch, layout.size);
@@ -293,10 +293,10 @@ void NativeWindows::place_window(uint64_t handle, DesktopRect outer, uint64_t in
 			effective = uint32_t(load(layout.flags, 4));
 			requested = {x, y, x + width, y + height};
 		} catch (...) {
-			process.unmap_memory(scratch);
+			process.return_memory(scratch);
 			throw;
 		}
-		process.unmap_memory(scratch);
+		process.return_memory(scratch);
 		window = objects.window(handle);
 		if (!window)
 			return;
@@ -432,7 +432,7 @@ void NativeWindows::place_window(uint64_t handle, DesktopRect outer, uint64_t in
 		(new_client[2] == old_client[2] && new_client[3] == old_client[3] ? 0x1000U : 0U);
 	placing.erase(handle);
 	placing_guard.added = false;
-	const auto scratch = process.map_memory(4096, PROT_READ | PROT_WRITE);
+	const auto scratch = process.lend_memory(4096);
 	try {
 		window = objects.window(handle);
 		const auto rel = relative(window->outer);
@@ -453,10 +453,10 @@ void NativeWindows::place_window(uint64_t handle, DesktopRect outer, uint64_t in
 		}
 		send(handle, 0x47, 0, scratch);
 	} catch (...) {
-		process.unmap_memory(scratch);
+		process.return_memory(scratch);
 		throw;
 	}
-	process.unmap_memory(scratch);
+	process.return_memory(scratch);
 }
 
 uint64_t NativeWindows::foreign_top_level(const std::u16string &class_name, bool titled, const std::u16string &title) const
@@ -1401,7 +1401,7 @@ void NativeWindows::register_manager_api(ApiRegistry &registry)
 	});
 	registry.add("EnumDisplayMonitors", 4, [this](ApiCall &call) {
 		const auto &metrics = objects.nonclient_metrics();
-		const auto rect = process.map_memory(4096, PROT_READ | PROT_WRITE);
+		const auto rect = process.lend_memory(4096);
 		try {
 			std::vector<uint8_t> bytes(16);
 			const int32_t values[4] = {0, 0, metrics.screen_x, metrics.screen_y};
@@ -1412,10 +1412,10 @@ void NativeWindows::register_manager_api(ApiRegistry &registry)
 			if (result.stop != NativeStop::returned)
 				throw result;
 		} catch (...) {
-			process.unmap_memory(rect);
+			process.return_memory(rect);
 			throw;
 		}
-		process.unmap_memory(rect);
+		process.return_memory(rect);
 		call.ret(1);
 	});
 	// MONITORINFO, or MONITORINFOEX with the device name in the caller's character width.
@@ -1491,78 +1491,24 @@ void NativeWindows::register_manager_api(ApiRegistry &registry)
 		call.write(call[4], std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(rect), sizeof(rect)));
 		call.ret(1);
 	});
-	// The one display has a single mode, which is the current one; mode numbers above 0 end the enumeration.
-	const auto display_mode = [this](ApiCall &call, size_t mode_index, size_t device_index, size_t output_index) {
-		const auto &metrics = objects.nonclient_metrics();
-		const int32_t mode = call.i32(mode_index);
-		if (call[device_index]) {
-			const auto name = call.wide(call[device_index], 64);
-			if (name != u"\\\\.\\DISPLAY1") {
-				call.fail(0);
-				return;
-			}
-		}
-		if (mode > 0 || mode < -2) {
-			call.fail(0);
-			return;
-		}
-		// A caller that leaves dmSize short still gets the fields up to dmICMMethod, with dmSize set to their size.
-		const uint32_t size = std::max<uint32_t>(call.load<uint16_t>(call[output_index] + 68), 188);
-		std::vector<uint8_t> bytes(size, 0);
-		const std::u16string device = u"\\\\.\\DISPLAY1";
-		std::memcpy(bytes.data(), device.data(), device.size() * 2);
-		const auto put = [&](size_t at, uint64_t value, size_t width) { for (size_t byte = 0; byte < width; ++byte) bytes[at + byte] = uint8_t(value >> (byte * 8)); };
-		put(66, 0x0401, 2);
-		put(68, size, 2);
-		// Position, orientation, bits per pixel, width, height, display flags and refresh rate.
-		put(72, 0x20 | 0x80 | 0x40000 | 0x80000 | 0x100000 | 0x200000 | 0x400000, 4);
-		put(168, 32, 4);
-		put(172, uint32_t(metrics.screen_x), 4);
-		put(176, uint32_t(metrics.screen_y), 4);
-		put(184, 60, 4);
-		call.write(call[output_index], bytes);
-		call.ret(1);
-	};
-	registry.add("EnumDisplaySettingsW", 3, [=](ApiCall &call) { display_mode(call, 1, 0, 2); });
-	registry.add("EnumDisplaySettingsExW", 4, [=](ApiCall &call) { display_mode(call, 1, 0, 2); });
-	// DEVMODEA holds its two names as 32 bytes each instead of 32 characters, so every later field sits 32, then 64 bytes earlier.
-	const auto display_mode_ansi = [this](ApiCall &call) {
-		const auto &metrics = objects.nonclient_metrics();
-		const int32_t mode = call.i32(1);
-		if ((call[0] && call.narrow(call[0], 32) != "\\\\.\\DISPLAY1") || mode > 0 || mode < -2) {
-			call.fail(0);
-			return;
-		}
-		const uint32_t size = std::max<uint32_t>(call.load<uint16_t>(call[2] + 36), 124);
-		std::vector<uint8_t> bytes(size, 0);
-		const std::string device = "\\\\.\\DISPLAY1";
-		std::memcpy(bytes.data(), device.data(), device.size());
-		const auto put = [&](size_t at, uint64_t value, size_t width) { for (size_t byte = 0; byte < width; ++byte) bytes[at + byte] = uint8_t(value >> (byte * 8)); };
-		put(34, 0x0401, 2);
-		put(36, size, 2);
-		put(40, 0x20 | 0x80 | 0x40000 | 0x80000 | 0x100000 | 0x200000 | 0x400000, 4);
-		put(104, 32, 4);
-		put(108, uint32_t(metrics.screen_x), 4);
-		put(112, uint32_t(metrics.screen_y), 4);
-		put(120, 60, 4);
-		call.write(call[2], bytes);
-		call.ret(1);
-	};
-	registry.add("EnumDisplaySettingsA", 3, [=](ApiCall &call) { display_mode_ansi(call); });
-	registry.add("EnumDisplaySettingsExA", 4, [=](ApiCall &call) { display_mode_ansi(call); });
+	register_screen_modes(registry);
 	// One adapter, and one monitor on it, for programs that ask which display they are on. The adapter is the first of the devices the
 	// configuration manager lists, so that a program finds the same one there.
-	static const auto adapter = [] {
-		struct { std::string name = "Raven Display", identifier = "PCI\\VEN_1AF4&DEV_1050", key; } found;
-		for (const auto &device : read_device_tree())
-			if (device.setup->name == u"Display") {
-				found.name = to_utf8(device.description).substr(0, 127);
-				found.identifier = to_utf8(device.hardware[0]);
-				found.key = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\" + to_utf8(device.driver);
-				break;
-			}
-		return found;
-	}();
+	// Read when a program first asks: the names come from a list of tens of thousands of lines.
+	static const auto adapter = []() -> const auto & {
+		static const auto known = [] {
+			struct { std::string name = "Raven Display", identifier = "PCI\\VEN_1AF4&DEV_1050", key; } found;
+			for (const auto &device : read_device_tree())
+				if (device.setup->name == u"Display") {
+					found.name = to_utf8(device.description).substr(0, 127);
+					found.identifier = to_utf8(device.hardware[0]);
+					found.key = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\" + to_utf8(device.driver);
+					break;
+				}
+			return found;
+		}();
+		return known;
+	};
 	const auto display_device = [](ApiCall &call, bool wide) {
 		const size_t size = wide ? 840 : 424;
 		if (call.u32(1) != 0 || !call[2] || call.load<uint32_t>(call[2]) != size) {
@@ -1580,20 +1526,16 @@ void NativeWindows::register_manager_api(ApiRegistry &registry)
 		record[1] = uint8_t(size >> 8);
 		const size_t name = 4, description = wide ? 68 : 36, flags = wide ? 324 : 164, identifier = wide ? 328 : 168;
 		put(name, monitor ? "\\\\.\\DISPLAY1\\Monitor0" : "\\\\.\\DISPLAY1");
-		put(description, monitor ? "Raven Monitor" : adapter.name);
+		put(description, monitor ? "Raven Monitor" : adapter().name);
 		record[flags] = monitor ? 3 : 5;
-		put(identifier, monitor ? "MONITOR\\RAVEN0000" : adapter.identifier);
+		put(identifier, monitor ? "MONITOR\\RAVEN0000" : adapter().identifier);
 		if (!monitor)
-			put(identifier + (wide ? 256 : 128), adapter.key);
+			put(identifier + (wide ? 256 : 128), adapter().key);
 		call.write(call[2], record);
 		call.ret(1);
 	};
 	registry.add("EnumDisplayDevicesA", 4, [=](ApiCall &call) { display_device(call, false); });
 	registry.add("EnumDisplayDevicesW", 4, [=](ApiCall &call) { display_device(call, true); });
-	// Programs declare how they handle scaling; the host's windows are not scaled by a second layer, so every declaration is accepted.
-	registry.add("SetProcessDPIAware", 0, [](ApiCall &call) { call.ret(1); });
-	registry.add("IsProcessDPIAware", 0, [](ApiCall &call) { call.ret(1); });
-	registry.add("SetProcessDpiAwarenessContext", 1, [](ApiCall &call) { call.ret(1); });
 	// The mouse as a pointer is a choice the process makes once; asking again for the other one is refused.
 	registry.add("EnableMouseInPointer", 1, [this](ApiCall &call) {
 		const bool enable = call.u32(0) != 0;

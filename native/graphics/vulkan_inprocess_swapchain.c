@@ -19,11 +19,11 @@
 
 struct swapchain {
 	VkDevice device;
-	// The queue the library signals an acquired image's semaphore and fence on.
+	// The queue of the first layout change, and of an acquired image that no queue of its family presented.
 	VkQueue queue;
 	uint32_t family;
-	// The program's queue of the last present, which hands the image over.
-	VkQueue presented;
+	// The program's queue that last presented each image; null for none.
+	VkQueue presented[IMAGES];
 	// The runtime's number for the swap chain.
 	uint64_t shown;
 	uint32_t count, next;
@@ -35,8 +35,8 @@ struct swapchain {
 	// the present before the one before it is done. IMAGES for none.
 	uint32_t blitting[2], blit_next;
 	// With a present queue: the number of the present that last gave each image to the runtime, counting from 1; the image is the
-	// program's again once the queue counts that many free.
-	uint32_t given_by[IMAGES];
+	// program's again once the queue counts that many free. A queue that counts each image alone counts the image's own presents.
+	uint32_t given_by[IMAGES], given_count;
 	// The sync files the queue held as the swap chain was retired, which the runtime no longer takes: the library closes them.
 	int32_t queued_fds[RAVEN_VULKAN_RING_ENTRIES];
 	// The window no longer has the swap chain's extent: every acquire is out of date, until the program makes a new swap chain.
@@ -49,8 +49,15 @@ struct swapchain {
 	VkSemaphore finished;
 	VkFence done;
 	PFN_vkGetSemaphoreFdKHR semaphore_fd;
-	// Signals a semaphore of an acquired image without a batch; null where the device cannot.
-	PFN_vkImportSemaphoreFdKHR import_semaphore;
+	// A device that is the processor makes a sync file only once all its work is done, which would keep each frame from starting before
+	// the one before it ends. There a thread of the library waits for the fence of each present's work, then queues the present.
+	uint8_t software, waiting, closing;
+	VkFence drawn[IMAGES];
+	pthread_t waiter;
+	pthread_mutex_t lock;
+	pthread_cond_t changed;
+	// The images given to the thread, by the number of their present, and how many it was given and has queued.
+	uint32_t order[IMAGES], handed, passed;
 	struct raven_vulkan_swapchain door;
 };
 
@@ -140,7 +147,7 @@ static VkResult record(VkCommandBuffer command, VkImage image, VkImageLayout fro
 	return DRIVER(vkEndCommandBuffer)(command);
 }
 
-// Runs one batch on the swap chain's queue, holding its lock.
+// Runs one batch on a queue, holding its lock.
 static VkResult submit(VkQueue queue, const VkSubmitInfo *batch, VkFence fence)
 {
 	queue_lock(queue);
@@ -151,13 +158,16 @@ static VkResult submit(VkQueue queue, const VkSubmitInfo *batch, VkFence fence)
 
 static void destroy(struct swapchain *s)
 {
-	const VkQueue used[] = {s->queue, s->presented};
-	for (size_t index = 0; index < sizeof used / sizeof *used; ++index)
-		if (used[index]) {
-			queue_lock(used[index]);
-			DRIVER(vkQueueWaitIdle)(used[index]);
-			queue_unlock(used[index]);
-		}
+	VkQueue idle = 0;
+	for (uint32_t index = 0; index <= IMAGES; ++index) {
+		const VkQueue used = index ? s->presented[index - 1] : s->queue;
+		if (!used || used == idle)
+			continue;
+		queue_lock(used);
+		DRIVER(vkQueueWaitIdle)(used);
+		queue_unlock(used);
+		idle = used;
+	}
 	if (s->pool)
 		DRIVER(vkDestroyCommandPool)(s->device, s->pool, 0);
 	if (s->finished)
@@ -165,6 +175,8 @@ static void destroy(struct swapchain *s)
 	if (s->done)
 		DRIVER(vkDestroyFence)(s->device, s->done, 0);
 	for (uint32_t index = 0; index < IMAGES; ++index) {
+		if (s->drawn[index])
+			DRIVER(vkDestroyFence)(s->device, s->drawn[index], 0);
 		if (s->images[index])
 			DRIVER(vkDestroyImage)(s->device, s->images[index], 0);
 		if (s->memory[index])
@@ -175,6 +187,8 @@ static void destroy(struct swapchain *s)
 	for (uint32_t index = 0; index < RAVEN_VULKAN_RING_ENTRIES; ++index)
 		if (s->queued_fds[index] >= 0)
 			close(s->queued_fds[index]);
+	pthread_cond_destroy(&s->changed);
+	pthread_mutex_destroy(&s->lock);
 	free(s);
 }
 
@@ -185,8 +199,8 @@ static VkResult make_image(struct swapchain *s, const VkSwapchainCreateInfoKHR *
 	const VkExternalMemoryImageCreateInfo external = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, 0,
 		VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
 	const VkImageCreateInfo image = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &external, 0, VK_IMAGE_TYPE_2D, info->imageFormat,
-		{info->imageExtent.width, info->imageExtent.height, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, s->door.usage,
-		VK_SHARING_MODE_EXCLUSIVE, 0, 0, VK_IMAGE_LAYOUT_UNDEFINED};
+		{info->imageExtent.width, info->imageExtent.height, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+		s->door.linear ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL, s->door.usage, VK_SHARING_MODE_EXCLUSIVE, 0, 0, VK_IMAGE_LAYOUT_UNDEFINED};
 	VkResult result = DRIVER(vkCreateImage)(s->device, &image, 0, &s->images[index]);
 	if (result != VK_SUCCESS)
 		return result;
@@ -435,20 +449,21 @@ static VkResult make_commands(struct swapchain *s)
 	return DRIVER(vkResetFences)(s->device, 1, &s->done);
 }
 
-// What a present's work signals: a semaphore whose sync file can be had, when the device has them, and a fence in any case.
+// What a present's work signals: a semaphore whose sync file can be had, when the device has them, and a fence in any case; a fence for
+// each image where the device is the processor.
 static VkResult make_signals(struct swapchain *s, VkPhysicalDevice physical)
 {
 	const VkFenceCreateInfo fence = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, 0, 0};
 	VkResult result = DRIVER(vkCreateFence)(s->device, &fence, 0, &s->done);
-	if (result != VK_SUCCESS)
+	for (uint32_t index = 0; s->software && index < s->count && result == VK_SUCCESS; ++index)
+		result = DRIVER(vkCreateFence)(s->device, &fence, 0, &s->drawn[index]);
+	if (result != VK_SUCCESS || s->software)
 		return result;
 	const VkPhysicalDeviceExternalSemaphoreInfo asked = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO, 0,
 		VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
 	VkExternalSemaphoreProperties offered = {VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES, 0, 0, 0, 0};
 	DRIVER(vkGetPhysicalDeviceExternalSemaphoreProperties)(physical, &asked, &offered);
 	s->semaphore_fd = device_command(s->device, "vkGetSemaphoreFdKHR");
-	if (offered.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT)
-		s->import_semaphore = device_command(s->device, "vkImportSemaphoreFdKHR");
 	if (!s->semaphore_fd || !(offered.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT))
 		return VK_SUCCESS;
 	const VkExportSemaphoreCreateInfo export = {VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO, 0, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
@@ -460,9 +475,25 @@ struct create_record {
 	VkDevice device;
 	const VkSwapchainCreateInfoKHR *info;
 	struct raven_vulkan_dmabuf_caps caps;
+	// Whether the window's screen takes pixels with red first as they are, which a Wayland compositor's does.
+	uint64_t red_first;
 	struct swapchain *made;
 	VkResult result;
 };
+
+// Whether the window's screen can show the images from their memory: 32-bit colours of a device that is the processor and draws linear
+// images as well as others, for a program that does not wait for the display.
+static int shown_in_place(VkPhysicalDevice physical, const VkSwapchainCreateInfoKHR *info)
+{
+	const VkFormat format = info->imageFormat;
+	if ((info->presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR && info->presentMode != VK_PRESENT_MODE_MAILBOX_KHR) ||
+		(format != VK_FORMAT_B8G8R8A8_UNORM && format != VK_FORMAT_B8G8R8A8_SRGB && format != VK_FORMAT_R8G8B8A8_UNORM &&
+			format != VK_FORMAT_R8G8B8A8_SRGB))
+		return 0;
+	VkFormatProperties features;
+	DRIVER(vkGetPhysicalDeviceFormatProperties)(physical, format, &features);
+	return !(features.optimalTilingFeatures & ~features.linearTilingFeatures);
+}
 
 static uint64_t linux_create_swapchain(void *record)
 {
@@ -478,6 +509,8 @@ static uint64_t linux_create_swapchain(void *record)
 		return 0;
 	}
 	s->device = r->device;
+	pthread_mutex_init(&s->lock, 0);
+	pthread_cond_init(&s->changed, 0);
 	memset(s->door.fds, -1, sizeof s->door.fds);
 	memset(s->queued_fds, -1, sizeof s->queued_fds);
 	s->door.window = surface_window(info->surface);
@@ -488,7 +521,6 @@ static uint64_t linux_create_swapchain(void *record)
 	s->door.usage = info->imageUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 	s->door.present_mode = info->presentMode;
 	s->count = info->minImageCount < 2 ? 2 : info->minImageCount > IMAGES ? IMAGES : info->minImageCount;
-	s->door.count = s->count;
 	s->blitting[0] = s->blitting[1] = IMAGES;
 	// A program may make its swap chain before it gets a queue: the library takes the first of a family the device made.
 	s->queue = device_queue(r->device, &s->family);
@@ -500,6 +532,12 @@ static uint64_t linux_create_swapchain(void *record)
 	VkPhysicalDeviceIDProperties ids = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES, 0, {0}, {0}, {0}, 0, 0};
 	VkPhysicalDeviceProperties2 properties = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &ids, {0}};
 	DRIVER(vkGetPhysicalDeviceProperties2)(physical, &properties);
+	s->software = properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+	s->door.linear = s->software && r->red_first && shown_in_place(physical, info);
+	// The compositor may hold the image it shows and the one before it, and the program holds one or two.
+	if (s->door.linear && s->count < 5)
+		s->count = 5;
+	s->door.count = s->count;
 	memcpy(s->door.device_uuid, ids.deviceUUID, sizeof ids.deviceUUID);
 	memcpy(s->door.driver_uuid, ids.driverUUID, sizeof ids.driverUUID);
 	VkPhysicalDeviceMemoryProperties types;
@@ -534,6 +572,21 @@ static uint64_t linux_close_descriptors(void *record)
 	return 0;
 }
 
+// Ends the thread that waits for the presents' work, once it has queued them all.
+static uint64_t linux_stop_waiter(void *record)
+{
+	struct swapchain *const s = record;
+	if (!s->waiting)
+		return 0;
+	pthread_mutex_lock(&s->lock);
+	s->closing = 1;
+	pthread_cond_signal(&s->changed);
+	pthread_mutex_unlock(&s->lock);
+	pthread_join(s->waiter, 0);
+	s->waiting = 0;
+	return 0;
+}
+
 static uint64_t linux_destroy_swapchain(void *record)
 {
 	destroy(record);
@@ -544,7 +597,7 @@ WINAPI VkResult hand_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCrea
 	VkSwapchainKHR *made)
 {
 	(void)allocator;
-	struct create_record record = {device, info, {0}, 0, VK_SUCCESS};
+	struct create_record record = {device, info, {0}, door(RAVEN_VULKAN_DOOR_RGBA, surface_window(info->surface), 0, 0), 0, VK_SUCCESS};
 	if (info->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR || info->presentMode == VK_PRESENT_MODE_FIFO_KHR)
 		door(RAVEN_VULKAN_DOOR_DMABUF_CAPS, surface_window(info->surface), info->imageFormat, (uint64_t)(uintptr_t)&record.caps);
 	for (int attempt = 0; attempt < 2; ++attempt) {
@@ -577,6 +630,7 @@ WINAPI void hand_vkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR handle, c
 	struct swapchain *const s = (struct swapchain *)(uintptr_t)handle;
 	if (!s)
 		return;
+	linux_call(linux_stop_waiter, s);
 	// The queue's place may serve another swap chain once this one is retired.
 	const struct raven_vulkan_ring *const ring = (const struct raven_vulkan_ring *)(uintptr_t)s->door.ring;
 	for (uint32_t index = 0; ring && index < RAVEN_VULKAN_RING_ENTRIES; ++index)
@@ -680,19 +734,14 @@ static uint64_t linux_acquire(void *record)
 		r->result = r->timeout ? VK_TIMEOUT : VK_NOT_READY;
 		return 0;
 	}
-	// The semaphore and fence the program waits on, and the image back from the runtime. A semaphore alone is signaled as a sync file
-	// that is done: a batch that waits for a semaphore of another batch starts about 1 ms after that one ends, each frame. The image
-	// then comes back in a batch on the queue that presented it, ahead of what the program draws there next, where that queue can run
-	// the library's commands.
+	// The semaphore and fence the program waits on, and the image back from the runtime. The batch goes to the queue that presented the
+	// image, where that queue can run the library's commands. There it follows the present's own batch: the runtime frees the image of a
+	// frame it does not show while that batch still waits. The semaphore orders the work on any other queue, which starts about 1 ms
+	// late for it with NVIDIA's driver.
 	const uint32_t commands = s->given[image] ? 1 : 0;
-	const VkQueue ahead = s->presented && queue_family(s->presented) == s->family ? s->presented : 0;
-	const VkImportSemaphoreFdInfoKHR done = {VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR, 0, r->semaphore, VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
-		VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, -1};
-	const int imported = r->semaphore && !r->fence && s->import_semaphore && (ahead || !commands) &&
-		s->import_semaphore(s->device, &done) == VK_SUCCESS;
-	const VkSubmitInfo batch = {VK_STRUCTURE_TYPE_SUBMIT_INFO, 0, 0, 0, 0, commands, &s->take[image], r->semaphore && !imported ? 1 : 0,
-		&r->semaphore};
-	if ((commands || !imported) && (r->result = submit(imported ? ahead : s->queue, &batch, r->fence)) != VK_SUCCESS)
+	const VkQueue queue = queue_family(s->presented[image]) == s->family ? s->presented[image] : s->queue;
+	const VkSubmitInfo batch = {VK_STRUCTURE_TYPE_SUBMIT_INFO, 0, 0, 0, 0, commands, &s->take[image], r->semaphore ? 1 : 0, &r->semaphore};
+	if ((r->result = submit(queue, &batch, r->fence)) != VK_SUCCESS)
 		return 0;
 	s->held[image] = 1;
 	s->given[image] = 0;
@@ -749,25 +798,40 @@ struct give_record {
 
 // Queues a present for the runtime and wakes it. The sync file stays open until the entry is used again, when the runtime has long taken
 // its copy; the result of a present the runtime could not show comes with a later one.
-static void queue_present(struct swapchain *s, struct raven_vulkan_ring *ring, struct give_record *r)
+static void queue_present(struct swapchain *s, struct raven_vulkan_ring *ring, uint32_t image, int fd)
 {
 	const uint32_t queued = ring->queued;
 	__typeof__(ring->entries[0]) *const entry = &ring->entries[queued % RAVEN_VULKAN_RING_ENTRIES];
 	if (entry->fd >= 0)
 		close(entry->fd);
-	entry->image = r->image;
-	entry->fd = r->fd;
-	r->fd = -1;
-	if (ring->per_image)
-		s->given_by[r->image] += 1;
-	else
-		s->given_by[r->image] = queued + 1;
+	entry->image = image;
+	entry->fd = fd;
 	__atomic_store_n(&ring->queued, queued + 1, __ATOMIC_RELEASE);
 	uint32_t *const bell = (uint32_t *)(uintptr_t)s->door.bell;
 	__atomic_add_fetch(bell, 1, __ATOMIC_RELEASE);
 	syscall(SYS_futex, bell, FUTEX_WAKE, 1, 0, 0, 0);
-	r->result = __atomic_exchange_n(&ring->result, 0, __ATOMIC_ACQ_REL);
-	r->queued = 1;
+}
+
+// The thread that queues each present of a device that is the processor once its work is done.
+static void *wait_for_work(void *context)
+{
+	struct swapchain *const s = context;
+	pthread_mutex_lock(&s->lock);
+	for (;;) {
+		while (s->passed == s->handed && !s->closing)
+			pthread_cond_wait(&s->changed, &s->lock);
+		if (s->passed == s->handed)
+			break;
+		const uint32_t image = s->order[s->passed % IMAGES];
+		pthread_mutex_unlock(&s->lock);
+		DRIVER(vkWaitForFences)(s->device, 1, &s->drawn[image], VK_TRUE, UINT64_MAX);
+		DRIVER(vkResetFences)(s->device, 1, &s->drawn[image]);
+		queue_present(s, (struct raven_vulkan_ring *)(uintptr_t)s->door.ring, image, -1);
+		pthread_mutex_lock(&s->lock);
+		++s->passed;
+	}
+	pthread_mutex_unlock(&s->lock);
+	return 0;
 }
 
 // Hands a presented image to the runtime once the work the present waits for is done: the sync file of a semaphore its batch signals, or
@@ -782,25 +846,38 @@ static uint64_t linux_give(void *record)
 		stages[index] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	const VkSubmitInfo batch = {VK_STRUCTURE_TYPE_SUBMIT_INFO, 0, waits, waits ? r->waits->pWaitSemaphores : 0, stages, 1,
 		&s->give[r->image], s->finished ? 1 : 0, &s->finished};
+	struct raven_vulkan_ring *const ring = (struct raven_vulkan_ring *)(uintptr_t)s->door.ring;
+	if (s->software && ring && !s->waiting)
+		s->waiting = !pthread_create(&s->waiter, 0, wait_for_work, s);
 	r->fd = -1;
 	if (waits > 16) {
 		r->result = VK_ERROR_OUT_OF_HOST_MEMORY;
 		return 0;
 	}
-	s->presented = r->queue;
-	if ((r->result = submit(r->queue, &batch, s->finished ? 0 : s->done)) != VK_SUCCESS)
+	if ((r->result = submit(r->queue, &batch, s->waiting ? s->drawn[r->image] : s->finished ? 0 : s->done)) != VK_SUCCESS)
 		return 0;
+	s->presented[r->image] = r->queue;
 	if (s->finished) {
 		const VkSemaphoreGetFdInfoKHR get = {VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR, 0, s->finished,
 			VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
 		r->result = s->semaphore_fd(s->device, &get, &r->fd);
-	} else if ((r->result = DRIVER(vkWaitForFences)(s->device, 1, &s->done, VK_TRUE, UINT64_MAX)) == VK_SUCCESS)
+	} else if (!s->waiting && (r->result = DRIVER(vkWaitForFences)(s->device, 1, &s->done, VK_TRUE, UINT64_MAX)) == VK_SUCCESS)
 		r->result = DRIVER(vkResetFences)(s->device, 1, &s->done);
 	s->held[r->image] = 0;
 	s->given[r->image] = 1;
-	struct raven_vulkan_ring *const ring = (struct raven_vulkan_ring *)(uintptr_t)s->door.ring;
-	if (ring && r->result == VK_SUCCESS)
-		queue_present(s, ring, r);
+	if (!ring || r->result != VK_SUCCESS)
+		return 0;
+	s->given_by[r->image] = ring->per_image ? s->given_by[r->image] + 1 : ++s->given_count;
+	if (s->waiting) {
+		pthread_mutex_lock(&s->lock);
+		s->order[s->handed++ % IMAGES] = r->image;
+		pthread_cond_signal(&s->changed);
+		pthread_mutex_unlock(&s->lock);
+	} else
+		queue_present(s, ring, r->image, r->fd);
+	r->fd = -1;
+	r->result = __atomic_exchange_n(&ring->result, 0, __ATOMIC_ACQ_REL);
+	r->queued = 1;
 	return 0;
 }
 
@@ -844,16 +921,10 @@ WINAPI VkResult hand_vkGetDeviceGroupPresentCapabilitiesKHR(VkDevice device, VkD
 	return VK_SUCCESS;
 }
 
-// Takes the first structure of a type out of a pNext chain; *previous is null when the removed link was the head.
-static VkBaseOutStructure *take_link(const void **head_next, VkStructureType type, VkBaseOutStructure **previous)
+// Takes the first structure of a type out of a chain past its head for the driver's call; what goes back is where it was.
+static VkBaseOutStructure *take_link(void *head, VkStructureType type, VkBaseOutStructure **previous)
 {
-	VkBaseOutStructure *at = (VkBaseOutStructure *)(uintptr_t)*head_next;
-	if (at && at->sType == type) {
-		*head_next = at->pNext;
-		*previous = 0;
-		return at;
-	}
-	for (; at && at->pNext; at = at->pNext)
+	for (VkBaseOutStructure *at = head; at->pNext; at = at->pNext)
 		if (at->pNext->sType == type) {
 			VkBaseOutStructure *const link = at->pNext;
 			at->pNext = link->pNext;
@@ -878,21 +949,26 @@ static uint64_t linux_create_image(void *record)
 	struct image_record *const r = record;
 	VkImageCreateInfo info = *(const VkImageCreateInfo *)r->info;
 	VkBaseOutStructure *previous = 0;
-	VkBaseOutStructure *const over = take_link(&info.pNext, VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR, &previous);
-	const struct swapchain *const s = over ? (const struct swapchain *)(uintptr_t)((const VkImageSwapchainCreateInfoKHR *)over)->swapchain : 0;
-	uint64_t modifier = s ? s->door.modifier : 0;
-	VkImageDrmFormatModifierListCreateInfoEXT mod_list = {VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT, info.pNext, 1,
+	VkBaseOutStructure *const over = take_link(&info, VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR, &previous);
+	const struct swapchain *const shared = over ? (const struct swapchain *)(uintptr_t)((const VkImageSwapchainCreateInfoKHR *)over)->swapchain : 0;
+	const int dmabuf = shared && shared->door.dmabuf;
+	const uint64_t modifier = dmabuf ? shared->door.modifier : 0;
+	const VkImageDrmFormatModifierListCreateInfoEXT modifiers = {VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT, info.pNext, 1,
 		&modifier};
-	VkExternalMemoryImageCreateInfo external = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
-		s && s->door.dmabuf ? (const void *)&mod_list : info.pNext,
-		s && s->door.dmabuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
-	if (s) {
-		if (s->door.dmabuf)
-			info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+	VkExternalMemoryImageCreateInfo external = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, dmabuf ? (const void *)&modifiers : info.pNext,
+		dmabuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+	if (shared) {
 		info.pNext = &external;
+		if (dmabuf)
+			info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+		else if (shared->door.linear)
+			info.tiling = VK_IMAGE_TILING_LINEAR;
 	}
+	struct handle_change changed[RAVEN_HANDLE_CHANGES];
+	const size_t count = host_handle_types(info.pNext, changed);
 	r->result = DRIVER(vkCreateImage)(r->device, &info, 0, r->made);
-	if (over && previous)
+	windows_handle_types(changed, count);
+	if (over)
 		previous->pNext = over;
 	return 0;
 }
@@ -921,7 +997,7 @@ static uint64_t linux_bind_images(void *record)
 	memcpy(copies, infos, r->count * sizeof *copies);
 	r->result = VK_SUCCESS;
 	for (uint32_t index = 0; index < r->count; ++index) {
-		VkBaseOutStructure *const link = take_link(&copies[index].pNext, VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR, &taken[index * 2]);
+		VkBaseOutStructure *const link = take_link(&copies[index], VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR, &taken[index * 2]);
 		taken[index * 2 + 1] = link;
 		if (!link)
 			continue;
@@ -937,7 +1013,7 @@ static uint64_t linux_bind_images(void *record)
 	if (r->result == VK_SUCCESS)
 		r->result = DRIVER(vkBindImageMemory2)(r->device, r->count, copies);
 	for (uint32_t index = r->count; index-- > 0;)
-		if (taken[index * 2 + 1] && taken[index * 2])
+		if (taken[index * 2 + 1])
 			taken[index * 2]->pNext = taken[index * 2 + 1];
 	free(taken);
 	free(copies);

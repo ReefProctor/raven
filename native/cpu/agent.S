@@ -14,7 +14,9 @@
  * segment registers the runtime asks for with its answer, which a signal frame does not carry (bit 0 the FS base, bit 1 the GS base,
  * bits 2 to 5 the FS, GS, DS and ES selectors), 405 the FS base and 406 the GS base asked for, 408 to 411 the FS, GS, DS and ES
  * selectors asked for. Selectors are loaded before bases: loading one sets its base from the descriptor. Words 412 and 415 are the
- * time stamp counter as the handler took the signal and as it let the thread go on; 413 and 414 are the runtime's (see CallCycles). */
+ * time stamp counter as the handler took the signal and as it let the thread go on; 413 and 414 are the runtime's (see CallCycles).
+ * Word 417 is set while nobody waits for the guest: the handler then hardly spins, and leaves the processor to others. Word 418 keeps in
+ * its low bits whether each of the last two waits outlasted a spin: when both did, the next one hardly spins either. */
 
 	.intel_syntax noprefix
 	.section .rodata, "a"
@@ -36,6 +38,8 @@
 	.set SIG_SETMASK, 2
 	.set PR_SET_SYSCALL_USER_DISPATCH, 59
 	.set PR_SYS_DISPATCH_ON, 1
+	/* In cycles of the time stamp counter, about what the longest spin takes: 750 short pauses are some 40000 of them, and a sleep and the wake as many again. */
+	.set LONG_WAIT, 80000
 	.set AGENT_THREAD, 1000
 	.set AGENT_WARDEN, 1001
 	.set SYS_POLL, 7
@@ -48,6 +52,8 @@
 	.set THREAD_CLONE, 0x00058f00	/* CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_PARENT | CLONE_THREAD | CLONE_SYSVSEM */
 
 	.global raven_agent, raven_agent_end, raven_agent_handler, raven_agent_restorer
+	/* Behind the rounds of a wait, the last four bytes of the instruction before: the runtime writes how many this processor needs. */
+	.global raven_agent_handler_rounds, raven_agent_service_rounds
 	.balign 64
 raven_agent:
 raven_agent_handler:
@@ -65,6 +71,7 @@ raven_agent_handler:
 	rdtsc
 	mov dword ptr [rbx + AGENT_STATE + 96], eax
 	mov dword ptr [rbx + AGENT_STATE + 100], edx
+	mov r12d, eax
 	mov dword ptr [rbx + AGENT_STATE], 1
 	/* Every register is the agent's to use: rt_sigreturn puts back the interrupted ones. */
 	lea rdi, [rbx + AGENT_STATE]
@@ -73,7 +80,13 @@ raven_agent_handler:
 	xor r10d, r10d
 	mov eax, SYS_FUTEX
 	syscall
-1:	mov ecx, 2000
+1:	mov ecx, 750
+raven_agent_handler_rounds:
+	mov eax, 20
+	cmp dword ptr [rbx + 417 * 8], 0
+	cmovne ecx, eax
+	cmp dword ptr [rbx + 418 * 8], 3
+	cmove ecx, eax
 2:	cmp dword ptr [rbx + AGENT_STATE], 1
 	jne short 3f
 	pause
@@ -86,7 +99,15 @@ raven_agent_handler:
 	mov eax, SYS_FUTEX
 	syscall
 	jmp short 1b
-3:	test dword ptr [rbx + AGENT_STATE + 32], 4
+3:	rdtsc
+	sub eax, r12d
+	mov edx, dword ptr [rbx + 418 * 8]
+	cmp eax, LONG_WAIT
+	cmc
+	adc edx, edx
+	and edx, 3
+	mov dword ptr [rbx + 418 * 8], edx
+	test dword ptr [rbx + AGENT_STATE + 32], 4
 	jz short 6f
 	mov eax, dword ptr [rbx + AGENT_STATE + 64]
 	mov fs, eax
@@ -137,8 +158,8 @@ raven_agent_exit:
 
 /* The service thread: the guest's own thread that makes system calls for the runtime, so the runtime never needs a guest thread
  * stopped to map, protect or release memory, start threads and the like. RDI is its block, in words: 0 the state (0 nothing, 1 a call
- * waits, 2 it is done; the runtime sleeps and wakes on its low half), 1 the call's number, 2 to 7 its arguments, 8 its result. It
- * never returns.
+ * waits, 2 it is done; the runtime sleeps and wakes on its low half), 1 the call's number, 2 to 7 its arguments, 8 its result, 9 as
+ * word 417 of a thread's block. It never returns.
  *
  * Number 1000 is the agent's own: it starts a guest thread already in the agent's hands, with argument 2 the top of the thread's
  * stack and argument 3 its block. The thread is a child of the runtime's (CLONE_PARENT from this thread, whose process the runtime
@@ -150,24 +171,46 @@ raven_agent_exit:
  * Number 1001 starts the guest's warden, with argument 2 the runtime's process id: a thread of the guest that waits for the runtime to
  * end and then ends the guest's whole process group, which no tracer does for tasks in the agent's hands. It waits on a pidfd, which
  * tells when the runtime's process ends rather than the thread that started the guest. It uses no stack and takes no signal. The
- * result is the warden's id, or the error of opening the pidfd. Words 10 to 11 of the block are its own. */
+ * result is the warden's id, or the error of opening the pidfd. Words 10 to 11 of the block are its own.
+ *
+ * Word 12 is as word 418 of a thread's block. Word 13 counts the runtime's operations that make several calls (see hold_agent): while
+ * there is one, the thread does not sleep between them. */
 	.global raven_agent_service
 raven_agent_service:
 	mov rbx, rdi
-1:	mov ecx, 2000
-2:	cmp dword ptr [rbx], 1
+	rdtsc
+	mov r13d, eax
+1:	mov ecx, 750
+raven_agent_service_rounds:
+	mov eax, 20
+	cmp dword ptr [rbx + 72], 0
+	cmovne ecx, eax
+	cmp dword ptr [rbx + 96], 3
+	cmove ecx, eax
+	/* It sleeps on the state it saw: an answer the runtime has not read yet is waited on like none. */
+2:	mov edx, dword ptr [rbx]
+	cmp edx, 1
 	je short 3f
 	pause
 	dec ecx
 	jnz short 2b
+	cmp dword ptr [rbx + 104], 0
+	jne short 1b
 	mov rdi, rbx
 	mov esi, FUTEX_WAIT
-	xor edx, edx
 	xor r10d, r10d
 	mov eax, SYS_FUTEX
 	syscall
 	jmp short 1b
-3:	mov rax, qword ptr [rbx + 8]
+3:	rdtsc
+	sub eax, r13d
+	mov edx, dword ptr [rbx + 96]
+	cmp eax, LONG_WAIT
+	cmc
+	adc edx, edx
+	and edx, 3
+	mov dword ptr [rbx + 96], edx
+	mov rax, qword ptr [rbx + 8]
 	mov rdi, qword ptr [rbx + 16]
 	mov rsi, qword ptr [rbx + 24]
 	mov rdx, qword ptr [rbx + 32]
@@ -180,6 +223,8 @@ raven_agent_service:
 	je 12f
 	syscall
 11:	mov qword ptr [rbx + 64], rax
+	rdtsc
+	mov r13d, eax
 	mov dword ptr [rbx], 2
 	mov rdi, rbx
 	mov esi, FUTEX_WAKE
@@ -292,6 +337,22 @@ raven_agent_spawned:
 	.global raven_agent_kernel
 raven_agent_kernel:
 	syscall
+	ret
+
+/* A read or a write of a file between a descriptor of the guest's and its own memory, which a guest waiting in its stub makes for the
+ * runtime (see NativeProcess::transfer_beside): the number in RCX, then the descriptor, the address and the size, as the request routine
+ * of the page of gates passes them. RDI and RSI are the caller's to keep, and the routine keeps the others it needs. */
+	.global raven_agent_transfer
+raven_agent_transfer:
+	push rdi
+	push rsi
+	mov rax, rcx
+	mov rdi, rdx
+	mov rsi, r8
+	mov rdx, r9
+	syscall
+	pop rsi
+	pop rdi
 	ret
 
 /* The bell of a host thread that sleeps for its guest (see served_stub.h): a served stub that left a call in the block R10 points to

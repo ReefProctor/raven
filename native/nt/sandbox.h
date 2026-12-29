@@ -33,7 +33,7 @@ public:
 	// Reads the prefix's sandbox.conf, and again whenever it changes. A line "read PATH" or "write PATH" grants a path to every program,
 	// "app-read PROGRAM<tab>PATH" and "app-write PROGRAM<tab>PATH" to one program and the programs it starts, "network off" takes the
 	// network away from every program and "app-network-off PROGRAM" from one program and the programs it starts. A line "link SCHEME" lets
-	// the Linux desktop hand the prefix SCHEME: addresses (see publish_links).
+	// the Linux desktop hand the prefix SCHEME: addresses (see publish_links). A line "bridge NAME" gives a pipe name to a host bridge.
 	void load(const std::filesystem::path &prefix);
 	// The program this runtime runs, by the Windows path of its executable, which the grants of one program are matched against.
 	void set_program(std::u16string program);
@@ -52,6 +52,9 @@ public:
 	// Windows ships. Each runtime adds these itself.
 	void allow_reading(const std::filesystem::path &host);
 	void allow_system_reading();
+	// Grants what the person named on the command line of a program started from the host, for this run. A file is the program's from then
+	// on, as one chosen in the file dialog is: a second start may pass it to the copy that already runs and end.
+	void hand_over(const std::filesystem::path &file);
 	// Records a lasting grant in sandbox.conf; only the control panel and the file dialog may.
 	bool record(const std::filesystem::path &host, bool write, std::u16string_view program);
 	std::vector<Grant> grants() const;
@@ -92,6 +95,8 @@ public:
 	// The serial ports the prefix shows its programs: a line "serial COM1<tab>/dev/ttyUSB0" opens that Linux device for COM1. Empty when
 	// no line names the port.
 	std::string serial_device(std::u16string_view port) const;
+	// The host bridge that has a pipe name, as its "bridge" line spells it (see brokered_bridge). Empty for every other pipe.
+	std::string bridge(std::u16string_view pipe) const;
 	// A desktop entry (x-scheme-handler/SCHEME) for each kind of address the prefix lets the desktop hand it that a program of the prefix
 	// registered (HKEY_CLASSES_ROOT\SCHEME with a "URL Protocol" value), and none for the others. Its command opens the address in the
 	// prefix with rundll32's ShellExec_RunDLL, as ShellExecute opens it there, with this runtime's window system.
@@ -114,6 +119,8 @@ public:
 	std::vector<std::string> child_options(bool trusted_child) const;
 
 private:
+	// Writes the line of a grant, for one program or, without one, for every program.
+	bool append(const std::filesystem::path &host, bool write, std::u16string_view program);
 	void refresh() const;
 	std::filesystem::path directory;
 	std::u16string program, parent_program;
@@ -125,6 +132,7 @@ private:
 	mutable std::vector<HostApp> exposed;
 	mutable std::vector<std::pair<std::string, std::string>> handlers;
 	mutable std::vector<std::string> schemes;
+	mutable std::vector<std::string> bridge_names;
 	mutable std::vector<Printer> printer_lines;
 	mutable std::vector<std::pair<std::string, std::string>> serial_lines;
 	mutable timespec configuration_time{};

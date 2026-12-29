@@ -267,6 +267,7 @@ jobs:
             arguments: --destination
             recipe: scripts/provision-graphics.py
             sources: native/graphics/backends.json
+            patches: native/graphics/patches/**
             materials: true
           - component: roots
             arguments: --output
@@ -317,7 +318,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.TARGET }}
-          key: component-${{ matrix.component }}-${{ matrix.materials && 'materials-' || '' }}${{ hashFiles(matrix.recipe, matrix.sources || matrix.recipe) }}
+          key: component-${{ matrix.component }}-${{ matrix.materials && 'materials-' || '' }}${{ hashFiles(matrix.recipe, matrix.sources || matrix.recipe, matrix.patches || matrix.recipe) }}
 
       - name: Provision ${{ matrix.component }}
         if: steps.cache.outputs.cache-hit != 'true'
@@ -410,7 +411,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: C:\ci\components\${{ matrix.component }}
-          key: component-${{ matrix.component }}-${{ matrix.patches && hashFiles(matrix.recipe, format('{0}/*.patch', matrix.patches)) || hashFiles(matrix.recipe, 'testdata/native_loader/cxx_library_client.cpp') }}
+          key: component-${{ matrix.component }}-${{ matrix.patches && hashFiles(matrix.recipe, format('{0}/*.patch', matrix.patches)) || hashFiles(matrix.recipe, 'testdata/native_loader/cxx_*', 'testdata/native_loader/concurrency_*', 'native/guest/raven-cxx/**', 'native/guest/raven-concrt/**') }}
 
       - name: Provision ${{ matrix.component }}
         if: steps.cache.outputs.cache-hit != 'true'
@@ -508,7 +509,7 @@ jobs:
           dnf install -y --setopt=install_weak_deps=False git python3 python3-fonttools cmake make ccache clang llvm lld bison patch \
             tar xz zstd cargo rust wayland-devel wayland-protocols-devel libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel \
             pixman-devel freetype-devel mesa-libEGL-devel mesa-libGL-devel mesa-libGLU-devel vulkan-loader-devel vulkan-headers \
-            openssl-devel zlib-devel binutils perl-IPC-Cmd perl-FindBin perl-Time-Piece perl-File-Compare perl-File-Copy
+            openssl-devel zlib-devel glibc-static libstdc++-static binutils perl-IPC-Cmd perl-FindBin perl-Time-Piece perl-File-Compare perl-File-Copy
           dnf clean all
           git config --global --add safe.directory "*"
 
@@ -565,15 +566,17 @@ jobs:
 
       - name: Build
         # Every file that does not build is listed in one run: the older libraries here are where these binaries break first.
-        run: cmake --build "${BUILD}" -j "$(nproc)" --target raven raven-runtime raven_vst -- -k
+        run: cmake --build "${BUILD}" -j "$(nproc)" --target raven raven-runtime raven_vst raven-bootstrap-linux raven-vulkan-linux -- -k
 
       - name: Check portability
-        run: python3 .github/scripts/check_portable.py 2.34 "${BUILD}/native/raven" "${BUILD}/native/raven-runtime" "${BUILD}/native/raven-vst.so"
+        run: |
+          python3 .github/scripts/check_portable.py 2.34 "${BUILD}/native/raven" "${BUILD}/native/raven-runtime" "${BUILD}/native/raven-vst.so" \
+            "${BUILD}/native/raven-bootstrap-linux" "${BUILD}/native/raven-vulkan-linux.so"
 
       - name: Pack host binaries
         run: |
           tar -C "${BUILD}/native" -cf /opt/ci/portable.tar --transform 's/^host-features.txt$/portable-features.txt/' raven raven-runtime \
-            raven-vst.so host-features.txt
+            raven-vst.so raven-bootstrap-linux raven-vulkan-linux.so host-features.txt
 
       - name: Upload host binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -665,7 +668,8 @@ jobs:
         run: |
           tar -C "${BUILD}/native" -m -xf /opt/ci/portable/portable.tar
           diff -u "${BUILD}/native/host-features.txt" "${BUILD}/native/portable-features.txt"
-          python3 .github/scripts/check_portable.py 2.34 "${BUILD}/native/raven" "${BUILD}/native/raven-runtime" "${BUILD}/native/raven-vst.so"
+          python3 .github/scripts/check_portable.py 2.34 "${BUILD}/native/raven" "${BUILD}/native/raven-runtime" "${BUILD}/native/raven-vst.so" \
+            "${BUILD}/native/raven-bootstrap-linux" "${BUILD}/native/raven-vulkan-linux.so"
 
       - name: Seal
         run: python3 scripts/package-native.py seal --source "${GITHUB_WORKSPACE}" --build "${BUILD}"
@@ -802,11 +806,17 @@ jobs:
         env:
           SOURCE: /__w/${{ github.event.repository.name }}/${{ github.event.repository.name }}
         run: |
-          docker run --rm --device /dev/ntsync --cap-add SYS_PTRACE --security-opt seccomp=unconfined --shm-size 2g \
-            -v "${GITHUB_WORKSPACE}:${SOURCE}" -v "${RUNNER_TEMP}/ci:/opt/ci" -w "${SOURCE}" \
-            -e BUILD=/opt/ci/build -e COMPONENTS=/opt/ci/components -e ARCHIVES=/opt/ci/archives -e XDG_RUNTIME_DIR=/run/ci-runtime \
-            fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c \
-            sh .github/scripts/ntsync-waits.sh
+          # Exit code 125 is Docker's own, as when the registry does not answer: the container did not start and no test ran.
+          for pause in 10 30 60 120 0; do
+            status=0
+            docker run --rm --device /dev/ntsync --cap-add SYS_PTRACE --security-opt seccomp=unconfined --shm-size 2g \
+              -v "${GITHUB_WORKSPACE}:${SOURCE}" -v "${RUNNER_TEMP}/ci:/opt/ci" -w "${SOURCE}" \
+              -e BUILD=/opt/ci/build -e COMPONENTS=/opt/ci/components -e ARCHIVES=/opt/ci/archives -e XDG_RUNTIME_DIR=/run/ci-runtime \
+              fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c \
+              sh .github/scripts/ntsync-waits.sh || status=$?
+            if [ $status != 125 ] || [ $pause = 0 ]; then exit $status; fi
+            sleep $pause
+          done
 
       - name: Upload results
         if: always()

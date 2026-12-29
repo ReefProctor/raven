@@ -20,6 +20,9 @@ namespace raven {
 // which the X library reaches through one.
 bool confine(const std::filesystem::path &prefix, bool abstract_sockets = false);
 bool confined();
+// Has a process of its own fork the brokers of the runtimes forked from this one, each at the first thing its runtime asks: a runtime
+// that asks for nothing, as most do, then starts without a broker. Called before the forks and outside the confinement.
+void keep_brokers(const std::filesystem::path &prefix);
 
 // A host path the confinement keeps out but the sandbox grants, opened by the broker; -1 with errno set when the broker refuses it.
 int brokered_open(const std::filesystem::path &host, int flags, mode_t mode);
@@ -39,6 +42,11 @@ bool brokered_notice(std::string_view application, std::string_view title, std::
 bool brokered_mail(std::string_view address, const std::vector<std::string> &files);
 // Opens host files and addresses with an exposed Linux program through the broker.
 bool brokered_host(std::string_view name, const std::vector<std::string> &targets);
+// A host bridge: a named pipe that a Linux program, its helper, serves instead of a program of the prefix. A line "bridge NAME" of
+// sandbox.conf gives it \\.\pipe\NAME, and the manifest /usr/share/raven/bridges/NAME.conf, which root alone can change, names the helper.
+// With `open`, a connection to a new helper, a socket that does not block. Without it, 0 when the bridge has a helper. -1 with errno set to
+// EACCES in a runtime without a broker, or ENOENT without a helper.
+int brokered_bridge(std::string_view name, bool open);
 
 // A runtime started by a confined runtime runs inside that confinement too, whatever its own, and so does any broker it starts: what only
 // the host can do, starting a Linux program or opening an address, goes to the broker of the outermost confined runtime instead, over a

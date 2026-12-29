@@ -12,10 +12,6 @@ namespace raven {
 
 size_t place_vulkan_in_guest(NativeProcess &process, PEModule &provider, const std::filesystem::path &library)
 {
-	// The first thread binds on its first call; the others are bound as they start (NativeProcess::new_thread). Without a selector the
-	// program's Vulkan calls stay with the runtime's bridge.
-	if (!process.linux_side() || !process.bind_linux_thread(process.context().registers.gs_base, process.save_thread(false).task))
-		return 0;
 	LinuxReach reach(process);
 	const uint64_t handle = reach.open(library.string());
 	const uint64_t start = handle ? reach.symbol(handle, "raven_vulkan_inprocess") : 0;
@@ -38,7 +34,7 @@ size_t place_vulkan_in_guest(NativeProcess &process, PEModule &provider, const s
 	if (!process.read_alone(record.names, names.data(), names.size() * 8) || !process.read_alone(record.entries, entries.data(),
 		entries.size() * 8))
 		throw std::runtime_error("cannot read the guest's Vulkan commands");
-	std::map<std::string, uint64_t> by_name;
+	std::map<std::string, uint64_t, std::less<>> by_name;
 	for (size_t index = 0; index < names.size(); ++index)
 		by_name.emplace(reach.string(names[index]), entries[index]);
 
@@ -55,7 +51,9 @@ size_t place_vulkan_in_guest(NativeProcess &process, PEModule &provider, const s
 			: std::vector<uint8_t>{0xb8, 0xf9, 0xff, 0xff, 0xff, 0xc3};
 		if (symbol.address + code.size() > image.size())
 			throw std::runtime_error("a vulkan-1.dll export lies outside its image");
-		std::memcpy(image.data() + symbol.address, code.data(), code.size());
+		// A thread that comes meanwhile meets the breakpoint until the rest of the code is there.
+		std::memcpy(image.data() + symbol.address + 1, code.data() + 1, code.size() - 1);
+		__atomic_store_n(image.data() + symbol.address, code[0], __ATOMIC_RELEASE);
 		placed += found != by_name.end();
 	}
 	return placed;

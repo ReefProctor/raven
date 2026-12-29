@@ -2,10 +2,10 @@
 #include "nt/shared_names.h"
 #include "nt/raven_input.h"
 #include "nt/text.h"
+#include "nt/text_tables.h"
 
 #include <algorithm>
 #include <cstdio>
-#include <cwctype>
 #include <utility>
 
 namespace raven {
@@ -79,6 +79,9 @@ void NativeWindows::register_api(ApiRegistry &registry)
 	register_manager_api(registry);
 	register_menu_api(registry);
 	register_ext_api(registry);
+	register_clipboard_api(registry);
+	register_system_parameters(registry);
+	register_dpi_awareness(registry);
 	register_scroll_api(registry);
 	register_long_api(registry);
 	register_state_api(registry);
@@ -117,7 +120,7 @@ void NativeWindows::register_api(ApiRegistry &registry)
 		registry.add(whole ? "GetWindowDC" : "GetDC", 1, [this, whole](ApiCall &call) {
 			const auto *window = call[0] ? std::as_const(objects).window(call[0]) : nullptr;
 			if (!window || call[0] == desktop_window() || !window->dc)
-				throw ApiDeclined{};
+				return call.decline();
 			DesktopDC device{window->bitmap, window->bitmap, call[0]};
 			device.leased = true;
 			objects.configure_window_dc(call[0], device, whole);
@@ -128,7 +131,7 @@ void NativeWindows::register_api(ApiRegistry &registry)
 		});
 	registry.add("ReleaseDC", 2, [this](ApiCall &call) {
 		if (!call[0] || call[0] == desktop_window() || !std::as_const(objects).window(call[0]))
-			throw ApiDeclined{};
+			return call.decline();
 		const auto *device = objects.dc(call[1]);
 		if (!device || !device->leased || device->window != call[0])
 			throw uint32_t(1400);
@@ -138,7 +141,7 @@ void NativeWindows::register_api(ApiRegistry &registry)
 	// A peek at the calling thread's own queue, beside the turn; in the turn, and for what retrieve leaves to it, the window dispatch.
 	registry.add("PeekMessageW", 5, [this](ApiCall &call) {
 		if (!call.alone)
-			throw ApiDeclined{};
+			return call.decline();
 		const std::array<uint64_t, 5> arguments{call[0], call[1], call[2], call[3], call[4]};
 		const std::function<void(uint64_t, std::span<const uint8_t>)> write = [&call](uint64_t address, std::span<const uint8_t> bytes) {
 			call.write(address, bytes);
@@ -234,24 +237,14 @@ void NativeWindows::register_api(ApiRegistry &registry)
 			call.write(call[0], bytes);
 			call.ret(call.u32(1));
 		});
-	registry.add("IsCharAlphaW", 1, [](ApiCall &call) { call.ret(std::iswalpha(wint_t(call.u32(0) & 0xffff)) != 0); });
-	registry.add("IsCharAlphaNumericW", 1, [](ApiCall &call) { call.ret(std::iswalnum(wint_t(call.u32(0) & 0xffff)) != 0); });
-	registry.add("IsCharLowerW", 1, [](ApiCall &call) { call.ret(std::iswlower(wint_t(call.u32(0) & 0xffff)) != 0); });
-	registry.add("IsCharUpperW", 1, [](ApiCall &call) { call.ret(std::iswupper(wint_t(call.u32(0) & 0xffff)) != 0); });
+	registry.add("IsCharAlphaW", 1, [](ApiCall &call) { call.ret((windows_class(1, char16_t(call[0])) & 0x100) != 0); });
+	registry.add("IsCharAlphaNumericW", 1, [](ApiCall &call) { call.ret((windows_class(1, char16_t(call[0])) & 0x104) != 0); });
+	registry.add("IsCharLowerW", 1, [](ApiCall &call) { call.ret((windows_class(1, char16_t(call[0])) & 0x2) != 0); });
+	registry.add("IsCharUpperW", 1, [](ApiCall &call) { call.ret((windows_class(1, char16_t(call[0])) & 0x1) != 0); });
 	registry.add("MessageBeep", 1, [](ApiCall &call) { call.ret(1); });
 	registry.add("LockWindowUpdate", 1, [](ApiCall &call) { call.ret(1); });
 	registry.add("NotifyWinEvent", 4, [](ApiCall &) {});
 	registry.add("FlashWindowEx", 1, [](ApiCall &call) { call.ret(0); });
-	registry.add("GetDoubleClickTime", 0, [this](ApiCall &call) { call.ret(double_click_time); });
-	// 0 stands for the usual time, and none is longer than five seconds.
-	registry.add("SetDoubleClickTime", 1, [this](ApiCall &call) {
-		constexpr uint32_t usual = 500, longest = 5000;
-		double_click_time = call.u32(0) ? std::min(call.u32(0), longest) : usual;
-		call.ret(1);
-	});
-	// The host swaps the buttons of its mouse before they get here, so a program finds them as they are and cannot swap them.
-	registry.add("SwapMouseButton", 1, [](ApiCall &call) { call.ret(0); });
-	registry.add("GetCaretBlinkTime", 0, [](ApiCall &call) { call.ret(530); });
 	registry.add("GetKeyboardLayout", 1, [](ApiCall &call) { call.ret(0x04090409); });
 	// The extra information of a thread's last message: what the thread itself set, since no input source attaches any.
 	registry.add("GetMessageExtraInfo", 0, [](ApiCall &call) { call.ret(message_extra_info()); });

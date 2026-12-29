@@ -5,6 +5,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
+#include <iterator>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <stdexcept>
@@ -91,6 +94,7 @@ bool NativeDesktop::delete_bitmap(uint64_t handle, bool let_go)
 	if (bitmap->stock) return true;
 	if (objects.selected(handle)) return false;
 	const auto address = bitmap->address;
+	auto pixels = bitmap->shared;
 	if (!objects.erase(handle))
 		return false;
 	// The bitmap has left the table under the desktop lock, but its pixels are the process's memory, which the turn guards: a deletion
@@ -100,8 +104,10 @@ bool NativeDesktop::delete_bitmap(uint64_t handle, bool let_go)
 		if (let_go) {
 			const DesktopRelease release;
 			process.unmap_memory(address);
+			keep_pixels(std::move(pixels));
 		} else {
 			process.unmap_memory(address);
+			keep_pixels(std::move(pixels));
 		}
 	}
 	return true;
@@ -167,6 +173,44 @@ uint64_t NativeDesktop::create_section(std::span<const uint64_t> args)
 	return bitmap;
 }
 
+// The host's side of a deleted DIB section, its pages and their mapping here, stays for the next one of its size: a program that draws
+// icons or whole frames through sections makes and deletes one after the other. The program's own mapping goes with the section.
+void NativeDesktop::keep_pixels(std::shared_ptr<SharedPixels> pixels)
+{
+	constexpr size_t largest = 256 * 1024, most = 1024 * 1024;
+	// Nothing else may show them any more.
+	if (!pixels || !pixels->alone() || pixels.use_count() != 1 || pixels->size() > largest)
+		return;
+	std::lock_guard lock(kept_lock);
+	if (kept_size + pixels->size() > most)
+		return;
+	kept.push_back(pixels);
+	kept_size += pixels->size();
+}
+
+NativeDesktop::MappedPixels NativeDesktop::map_pixels(size_t bytes)
+{
+	const size_t size = (bytes + 4095) & ~size_t(4095);
+	std::shared_ptr<SharedPixels> pixels;
+	{
+		std::lock_guard lock(kept_lock);
+		const auto found = std::find_if(kept.rbegin(), kept.rend(), [&](const auto &one) { return one->size() == size; });
+		if (found != kept.rend()) {
+			pixels = std::move(*found);
+			kept.erase(std::next(found).base());
+			kept_size -= size;
+		}
+	}
+	if (pixels) {
+		std::memset(pixels->data(), 0, size);
+	} else {
+		const auto pages = process.store_pages(size);
+		pixels = SharedPixels::stored(pages.descriptor, pages.offset, size);
+	}
+	const auto address = process.map_stored(pixels->offset(), size);
+	return {address, std::move(pixels)};
+}
+
 uint64_t NativeDesktop::allocate_dib(uint32_t width,uint32_t height,uint32_t bits,bool top_down,std::vector<uint32_t> palette,uint64_t section,uint64_t section_offset)
 {
 	const size_t stride=((size_t(width)*bits+31)/32)*4;
@@ -183,12 +227,16 @@ uint64_t NativeDesktop::allocate_dib(uint32_t width,uint32_t height,uint32_t bit
 			try { shared=std::make_shared<SharedPixels>(found->first,section_offset,(bytes+4095)&~size_t(4095)); }
 			catch (const std::invalid_argument &) { environment.set_last_error(87); return 0; }
 		} else {
-			shared=std::make_shared<SharedPixels>((bytes+4095)&~size_t(4095));
+			auto mapped=map_pixels(bytes);
+			address=mapped.address;
+			shared=std::move(mapped.pixels);
 		}
-		address=process.map_shared(shared->descriptor(),shared->size(),shared->offset());
+		if (section) address=process.map_shared(shared->descriptor(),shared->size(),shared->offset());
 		DesktopBitmap record{width,height,bits,{},address,top_down,false,true,shared};
 		record.stride=uint32_t(stride);
 		record.palette=std::move(palette);
+		// Five bits a channel are what 16 bits mean unless the program says otherwise.
+		if (bits==16) record.masks={0x7c00,0x3e0,0x1f};
 		bitmap=objects.add(std::move(record));
 	} catch (const std::bad_alloc &) {
 		if (address) process.unmap_memory(address);
@@ -213,8 +261,9 @@ uint64_t NativeDesktop::allocate_bitmap(uint32_t width,uint32_t height,uint32_t 
 	try {
 		std::shared_ptr<SharedPixels> shared;
 		if (section) {
-			shared=std::make_shared<SharedPixels>((bytes+4095)&~size_t(4095));
-			address=process.map_shared(shared->descriptor(),shared->size());
+			auto mapped=map_pixels(bytes);
+			address=mapped.address;
+			shared=std::move(mapped.pixels);
 		}
 		bitmap=objects.add(DesktopBitmap{width,height,depth,section ? std::vector<uint8_t>{} : std::vector<uint8_t>(bytes),address,top_down,false,section,shared});
 	} catch (const std::bad_alloc &) {
@@ -285,7 +334,7 @@ static IconBitmap stretch_icon(const IconBitmap &image, uint32_t width, uint32_t
 
 bool NativeDesktop::draw(std::span<const uint64_t> args)
 {
-	const auto *dc = objects.dc(args[0]);
+	auto *dc = objects.dc(args[0]);
 	const auto *icon = objects.icon(args[3]);
 	if (!dc || !icon) {
 		environment.set_last_error(6);
@@ -331,6 +380,7 @@ bool NativeDesktop::draw(std::span<const uint64_t> args)
 		for (auto x = x0; x < x1; ++x) {
 			if (!dc->contains(x,y)) continue;
 			changed=true;
+			dc->touch(x,y,x+1,y+1);
 			const size_t source = size_t(y-top)*image.color.width+size_t(x-left);
 			const size_t row = bitmap->top_down ? size_t(y) : bitmap->height-1-size_t(y);
 			const size_t target = (row*bitmap->width+size_t(x))*4;

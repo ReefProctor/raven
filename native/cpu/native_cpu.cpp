@@ -4,6 +4,7 @@
 #include "agent_tasks.h"
 #include "served_queue.h"
 #include "served_stub.h"
+#include "spin.h"
 #include "call_cycles.h"
 #include "nt/warm_host.h"
 #include "nt/runtime_profile.h"
@@ -26,6 +27,7 @@
 #include <ctime>
 #include <linux/futex.h>
 #include <mutex>
+#include <new>
 #include <condition_variable>
 #include <deque>
 #include <sched.h>
@@ -51,6 +53,12 @@
 #include <unistd.h>
 
 namespace raven {
+
+// A system call made in the guest that the kernel answered with an error number.
+struct GuestCallRefused : std::runtime_error {
+	GuestCallRefused(const char *caller, int number) : std::runtime_error(std::string(caller) + " syscall: " + std::strerror(number)), error(number) {}
+	int error;
+};
 
 // Parallel guests are served by one host thread per guest thread, each tracing its own task; RAVEN_COROUTINE_HOST=1 keeps the older
 // host, where one thread serves every task and switches between coroutines.
@@ -162,6 +170,8 @@ public:
 	uint64_t linux_side = 0;
 	// `served` is polled while the guest runs: calls the guest makes without stopping are answered there.
 	int wait(const std::function<bool()> *served = nullptr);
+	// Set to 1 while the wait sleeps, for the stubs of a 32-bit guest (see raven_served_calls32).
+	uint64_t *bell = nullptr;
 	uint64_t syscall(uint64_t number, uint64_t a1 = 0, uint64_t a2 = 0, uint64_t a3 = 0,
 		uint64_t a4 = 0, uint64_t a5 = 0, uint64_t a6 = 0);
 	// Runs the runtime's own 64-bit code from `entry` with RAX and the argument registers of a system call set, until it stops on its
@@ -245,6 +255,34 @@ void NativeChild::end()
 	ended.store(true, std::memory_order_release);
 }
 
+// Starts the program `path` in a process group of its own, traced, with the descriptors it is handed. The new process borrows this one's
+// memory until it has become the program: copying the map of a runtime that holds a whole registry takes longer than the rest of its birth.
+// Signals wait meanwhile, as a handler that ran in it would change what it borrows.
+[[gnu::noinline]] static pid_t start_guest(const char *path, int host_channel, int guest_channel, std::span<const int> image_fds)
+{
+	sigset_t every, previous;
+	sigfillset(&every);
+	pthread_sigmask(SIG_SETMASK, &every, &previous);
+	const pid_t child = vfork();
+	if (child != 0) {
+		pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+		return child;
+	}
+	if (setpgid(0, 0) == -1)
+		_exit(126);
+	close(host_channel);
+	if (fcntl(guest_channel, F_SETFD, 0) == -1)
+		_exit(126);
+	for (const int fd : image_fds)
+		if (fcntl(fd, F_SETFD, 0) == -1)
+			_exit(126);
+	if (ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) == -1)
+		_exit(126);
+	pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+	execl(path, path, static_cast<char *>(nullptr));
+	_exit(127);
+}
+
 NativeChild::NativeChild(std::span<const int> image_fds, const std::string &bootstrap, std::chrono::milliseconds timeout)
 	: deadline(std::chrono::steady_clock::now() + timeout)
 {
@@ -254,26 +292,11 @@ NativeChild::NativeChild(std::span<const int> image_fds, const std::string &boot
 		throw std::runtime_error("cannot create native descriptor channel");
 	host_channel = channel[0];
 	guest_channel = channel[1];
-	set_pid(fork());
+	set_pid(start_guest(path, host_channel, guest_channel, image_fds));
 	if (pid() == -1) {
 		close(guest_channel);
 		stop();
 		throw std::runtime_error("cannot fork native guest");
-	}
-	if (pid() == 0) {
-		if (setpgid(0, 0) == -1)
-			_exit(126);
-		close(host_channel);
-		if (fcntl(guest_channel, F_SETFD, 0) == -1)
-			_exit(126);
-		for (int fd : image_fds) {
-			if (fcntl(fd, F_SETFD, 0) == -1)
-				_exit(126);
-		}
-		if (ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) == -1)
-			_exit(126);
-		execl(path, path, static_cast<char *>(nullptr));
-		_exit(127);
 	}
 	close(guest_channel);
 	group = pid();
@@ -510,15 +533,16 @@ void NativeChild::stop()
 		kill(-group, SIGKILL);
 		// Other threads of the runtime reap tasks of the group as well (a host thread its own task as its thread ends), and a waitpid
 		// that sleeps for a task another thread then reaps is not woken: it would sleep on with nothing left to wait for. The group is
-		// waited for without sleeping in the kernel, until none of its tasks is left.
-		for (;;) {
+		// waited for without sleeping in the kernel, until none of its tasks is left: a small program's are gone in a tenth of a
+		// millisecond, one with much memory takes longer.
+		for (long pause_time = 50'000;; pause_time = std::min(pause_time * 2, 1'000'000L)) {
 			int status = 0;
 			const pid_t reaped = waitpid(-group, &status, __WALL | WNOHANG);
 			if (reaped > 0 || (reaped == -1 && errno == EINTR))
 				continue;
 			if (reaped == -1)
 				break;
-			const timespec pause{0, 1'000'000};
+			const timespec pause{0, pause_time};
 			nanosleep(&pause, nullptr);
 		}
 		agent::release_group(group);
@@ -625,7 +649,9 @@ int NativeChild::wait(const std::function<bool()> *served)
 	// asleep, which leaves the processor to it. Waiting asleep at once costs a wake-up on every stop, which a program that stops thousands
 	// of times a second, as a game's graphics threads do, pays in frames. On a loaded machine a sleeping tracer is also woken late, so a
 	// window that handles one input in a few hundred stops took seconds with a short poll; two thousand tries keep it within its frame.
-	// A served call made meanwhile ends in a trap, which wakes the wait.
+	// A served call made meanwhile ends in a trap, which wakes the wait. A start prepared ahead of its request is in no hurry: it leaves
+	// the processor to the starts that run.
+	const unsigned patience = warm_waiting() ? 20 : 2000;
 	unsigned polls = 0;
 	for (;;) {
 		// A guest that is being served keeps running, so it is as busy as one that just started; it never stops for its calls, so its
@@ -644,7 +670,7 @@ int NativeChild::wait(const std::function<bool()> *served)
 				return -2;
 			if (now >= deadline)
 				return -1;
-			if (++polls < 2000)
+			if (++polls < patience)
 				continue;
 			const auto until = slice_end ? std::min(*slice_end, deadline) : deadline;
 			const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(until - now).count();
@@ -653,7 +679,11 @@ int NativeChild::wait(const std::function<bool()> *served)
 			alarm.it_value.tv_nsec = left % 1000000000;
 			const timer_t timer = wait_timer();
 			timer_settime(timer, 0, &alarm, nullptr);
+			if (served && bell)
+				__atomic_store_n(bell, 1, __ATOMIC_SEQ_CST);
 			result = agent::wait(pid(), &status, 0);
+			if (served && bell)
+				__atomic_store_n(bell, 0, __ATOMIC_SEQ_CST);
 			const itimerspec off{};
 			timer_settime(timer, 0, &off, nullptr);
 		}
@@ -708,7 +738,7 @@ uint64_t NativeChild::run_owned(uint64_t entry, uint64_t trap, uint64_t number, 
 	if (registers.rip != trap + 1)
 		throw std::runtime_error("native syscall stopped outside its gate");
 	if (registers.rax >= uint64_t(-4095))
-		throw std::runtime_error("native syscall: " + std::string(std::strerror(static_cast<int>(-registers.rax))));
+		throw GuestCallRefused("native", static_cast<int>(-registers.rax));
 	return registers.rax;
 }
 
@@ -754,7 +784,7 @@ std::vector<uint64_t> NativeChild::syscalls(std::span<const std::array<uint64_t,
 	syscall(SYS_munmap, table, length);
 	for (const auto &call : done) {
 		if (call[0] >= uint64_t(-4095))
-			throw std::runtime_error("native syscall: " + std::string(std::strerror(static_cast<int>(-call[0]))));
+			throw GuestCallRefused("native", static_cast<int>(-call[0]));
 		results.push_back(call[0]);
 	}
 	return results;
@@ -796,14 +826,40 @@ struct NativeProcess::State {
 		size_t size = 0;
 		// Stands for the guest's private memory (a stack): what is discarded in it reads as zero again.
 		bool private_pages = false;
-		~SharedView() { if (host != MAP_FAILED) munmap(host, size); }
+		// The mapping belongs to someone else, such as the image a module was loaded from, which outlives the view.
+		bool borrowed = false;
+		// The part of the process's store its pages are in, which they go back to the system from (see share_memory).
+		int store = -1;
+		off_t offset = 0;
+		~SharedView()
+		{
+			if (host == MAP_FAILED || borrowed)
+				return;
+			munmap(host, size);
+			if (store >= 0)
+				fallocate(store, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, off_t(size));
+		}
 	};
 	struct SharedFile {
 		int descriptor = -1;
 		~SharedFile() { if (descriptor >= 0) close(descriptor); }
 	};
 	static std::unique_ptr<SharedView> private_view(size_t size, SharedFile &file);
+	// The file share_memory and map_shared_memory take their pages from, its descriptor in the guest and where the next view begins. The
+	// guest holds the file too, and every view has a part of its own that is never used again: a view then takes the guest one system
+	// call, where a file apiece takes five, and a thread has three. The file is as long as it may ever get, and holds only the pages that
+	// were written. It outlives the views.
+	static constexpr off_t longest_store = off_t(1) << 60;
+	SharedFile store;
+	uint64_t guest_store = UINT64_MAX;
+	off_t store_end = 0;
+	// Where the next view of a 64-bit guest goes (see map_view).
+	static constexpr uint64_t first_view = 0x21000000000;
+	uint64_t next_view = first_view;
+	off_t store_part(size_t size);
+	std::unique_ptr<SharedView> store_view(size_t size);
 	std::map<uint64_t, std::unique_ptr<SharedView>> shared_views;
+	void share_image(LoadedImage &image);
 	// Guards what records the guest's memory (the mappings and allocations, the shared views and the served blocks among them, and the
 	// API breakpoints in it): a host thread changes it beside the turn for the calls of its own thread (VirtualAlloc and VirtualFree)
 	// while the turn reads and changes it. Held over a whole operation, including the guest's system calls it makes; recursive, as one
@@ -816,8 +872,14 @@ struct NativeProcess::State {
 	uint64_t mapping_changes = 0;
 	std::vector<std::pair<uint64_t, uint64_t>> allocations;
 	std::vector<std::pair<uint64_t, uint64_t>> image_allocations;
+	// The blocks lend_memory gives again, by address and size: they are in `allocations` as well.
+	std::vector<std::pair<uint64_t, uint64_t>> unlent;
+	// The blocks return_shared_memory keeps for map_shared_memory, readable and writable and full of zeros.
+	std::vector<std::pair<uint64_t, uint64_t>> spare_views;
 	// The API breakpoints (see ApiTrap).
 	std::map<uint64_t, ApiTrap> api_traps;
+	// The traps stay with the process's memory when it ends (see leave_api_traps).
+	bool traps_left = false;
 	// Where add_api_trap put the last one: traps come by the thousand in rising order, and the next goes right after it.
 	std::map<uint64_t, ApiTrap>::iterator last_trap = api_traps.end();
 	// The guest page add_api_trap last read, for the traps next to each other that follow; cleared whenever guest memory changes.
@@ -859,7 +921,13 @@ struct NativeProcess::State {
 	std::vector<uint64_t> queued_stubs;
 	// Walked at every synchronous served call, so it is kept flat.
 	std::vector<std::pair<uint64_t, uint64_t *>> queued_blocks;
+	// What draws the records a thread left in its block's ring; empty while the threads leave none.
+	Drawing drawing;
 	std::map<uint64_t *, uint64_t> served_owners;
+	// Where the code the served exports of 32-bit providers share stands.
+	std::vector<uint64_t> served_shared32;
+	// The block every thread of a 32-bit guest that runs one thread at a time leaves its calls in; zero for any other guest.
+	uint64_t served_guest32 = 0;
 	std::vector<uint64_t> served_yield_traps;
 	size_t served_stub_size = 0;
 	// The breakpoint a stub reaches when it has waited too long for its answer.
@@ -944,6 +1012,49 @@ std::unique_ptr<NativeProcess::State::SharedView> NativeProcess::State::private_
 	return view;
 }
 
+off_t NativeProcess::State::store_part(size_t size)
+{
+	const off_t length = off_t((size + 4095) & ~size_t(4095));
+	if (length > longest_store - store_end)
+		throw std::runtime_error("native private memory is used up");
+	return std::exchange(store_end, store_end + length);
+}
+
+std::unique_ptr<NativeProcess::State::SharedView> NativeProcess::State::store_view(size_t size)
+{
+	auto view = std::make_unique<SharedView>();
+	view->size = (size + 4095) & ~size_t(4095);
+	view->private_pages = true;
+	view->offset = store_part(size);
+	view->host = mmap(nullptr, view->size, PROT_READ | PROT_WRITE, MAP_SHARED, store.descriptor, view->offset);
+	if (view->host == MAP_FAILED)
+		throw std::runtime_error("cannot map native private memory in host");
+	view->store = store.descriptor;
+	return view;
+}
+
+// The guest maps an image from the file the host maps as well, so what a program keeps in its image, its constant strings above all, is
+// read without a call into the kernel. The pages of a lent image are copies of each side's own and stay out.
+void NativeProcess::State::share_image(LoadedImage &image)
+{
+	const auto bytes = image.data();
+	const auto share = [&](uint64_t from, uint64_t to) {
+		if (from >= to)
+			return;
+		auto view = std::make_unique<SharedView>();
+		view->host = bytes.data() + from;
+		view->size = size_t(to - from);
+		view->borrowed = true;
+		shared_views.insert_or_assign(image.base() + from, std::move(view));
+	};
+	uint64_t at = 0;
+	for (const auto &range : image.lent()) {
+		share(at, range.file_offset);
+		at = range.file_offset + range.size;
+	}
+	share(at, bytes.size());
+}
+
 void NativeProcess::State::require_stopped() const
 {
 	if (!child || child->pid() == -1) {
@@ -988,6 +1099,20 @@ bool NativeProcess::State::covers(uint64_t address, size_t size, int protection)
 	return true;
 }
 
+// Empties the x87 and vector registers of an extended state, as Windows starts a thread; the control words and the memory keys stay.
+static void clear_vectors(std::vector<uint8_t> &xstate)
+{
+	constexpr size_t registers = 32, registers_end = 416, present = 512;
+	constexpr uint64_t kept = 0x203;
+	std::fill(xstate.begin() + registers, xstate.begin() + registers_end, uint8_t(0));
+	if (xstate.size() < present + 8)
+		return;
+	uint64_t parts = 0;
+	std::memcpy(&parts, xstate.data() + present, sizeof parts);
+	parts &= kept;
+	std::memcpy(xstate.data() + present, &parts, sizeof parts);
+}
+
 NativeProcess::NativeProcess(std::span<LoadedImage *const> images, const std::string &bootstrap,
 	std::chrono::milliseconds setup_timeout, NativeMode mode, uint64_t stack_reserve) : state(std::make_unique<State>())
 {
@@ -1003,6 +1128,8 @@ NativeProcess::NativeProcess(std::span<LoadedImage *const> images, const std::st
 		if (mapped_image->data().size() > state->limit() || mapped_image->base() > state->limit() - mapped_image->data().size())
 			throw std::runtime_error("native image does not fit the guest address space");
 		descriptors.push_back(mapped_image->descriptor());
+		if (mapped_image->lender() >= 0)
+			descriptors.push_back(mapped_image->lender());
 	}
 	// The first thread's stack is as large as the program's headers reserve, as Windows makes it, from 1 MiB to 64 MiB. Both sides map
 	// it; the guest is born with its file.
@@ -1020,6 +1147,9 @@ NativeProcess::NativeProcess(std::span<LoadedImage *const> images, const std::st
 		image_calls.push_back(calls.size());
 		calls.push_back({SYS_mmap, mapped_image->base(), mapped_image->data().size(), PROT_NONE, MAP_SHARED | MAP_FIXED_NOREPLACE,
 			static_cast<uint64_t>(mapped_image->descriptor()), 0});
+		for (const auto &range : mapped_image->lent())
+			calls.push_back({SYS_mmap, range.address, range.size, PROT_NONE, MAP_PRIVATE | MAP_FIXED,
+				static_cast<uint64_t>(mapped_image->lender()), range.file_offset});
 		for (const auto &mapping : mapped_image->mappings())
 			calls.push_back({SYS_mprotect, mapping.address, mapping.size, static_cast<uint64_t>(mapping.protection), 0, 0, 0});
 	}
@@ -1031,6 +1161,7 @@ NativeProcess::NativeProcess(std::span<LoadedImage *const> images, const std::st
 			state->mappings.insert_or_assign(mapping.address, mapping);
 			++state->mapping_changes;
 		}
+		state->share_image(*images[index]);
 	}
 	state->initial_stack_size = stack_size;
 	const uint64_t low_flag = mode == NativeMode::x86 ? MAP_32BIT : 0;
@@ -1070,7 +1201,10 @@ NativeProcess::NativeProcess(std::span<LoadedImage *const> images, const std::st
 	registers.orig_rax = uint64_t(-1);
 	registers.eflags = 0x202;
 	trace(PTRACE_SETREGS, child.pid(), &registers);
-	context();
+	// The threads the runtime starts later are copies of this one.
+	auto fresh = context();
+	clear_vectors(fresh.xstate);
+	set_task_xstate(child.pid(), fresh.xstate);
 	if (std::getenv("RAVEN_PARALLEL")) {
 		child.enable_parallel();
 		// This task only executes owned memory gates, including while every Windows thread is running.
@@ -1138,6 +1272,11 @@ NativeProcess::~NativeProcess()
 	std::erase_if(outer_calls, [this](const OuterCall &outer) { return outer.call.process == this; });
 	held_in_stub = false;
 	forget_registers();
+	// The store goes as a whole.
+	for (const auto &[address, view] : state->shared_views)
+		view->store = -1;
+	if (state->traps_left)
+		static_cast<void>(new std::map<uint64_t, ApiTrap>(std::move(state->api_traps)));
 }
 
 void NativeProcess::install_seccomp()
@@ -1245,7 +1384,7 @@ std::vector<uint8_t> NativeProcess::read_memory(uint64_t address, size_t size) c
 		const iovec local{result.data() + offset, count};
 		const iovec remote{reinterpret_cast<void *>(address + offset), count};
 		// Through the task that lives as long as the process: a host thread beside the turn reads while the turn switches the child.
-		CallCycles::instance().copied();
+		CallCycles::instance().copied(address + offset);
 		const auto copied = process_vm_readv(state->memory_reader(), &local, 1, &remote, 1, 0);
 		if (copied < 0 && errno == EINTR) continue;
 		if (copied <= 0)
@@ -1291,6 +1430,22 @@ void NativeProcess::set_guest_windows(std::vector<GuestWindow> windows, uint64_t
 	leave_guest_window = std::move(leave);
 }
 
+// Lets go of what the thread of the block lists as held in its window.
+static void leave_listed(pid_t task, uint64_t block)
+{
+	using Window = NativeProcess::GuestWindow;
+	uint32_t count = 0;
+	uint64_t held[Window::most];
+	if (!read_task(task, block + Window::listed, &count, sizeof count) || count > Window::most || !read_task(task, block + Window::list, held, count * 8))
+		throw std::runtime_error("cannot read what a native task holds in a guest window");
+	for (uint32_t index = 0; index < count; ++index)
+		leave_guest_window(held[index]);
+	uint32_t none = 0;
+	const iovec local{&none, sizeof none}, remote{reinterpret_cast<void *>(block + Window::listed), sizeof none};
+	if (count && process_vm_writev(task, &local, 1, &remote, 1, 0) != ssize_t(sizeof none))
+		throw std::runtime_error("cannot clear what a native task holds in a guest window");
+}
+
 void NativeProcess::settle_window(pid_t task)
 {
 	if (guest_windows.empty())
@@ -1311,7 +1466,9 @@ void NativeProcess::settle_window(pid_t task)
 	const GuestWindow &window = *(after - 1);
 	const uint64_t offset = at - window.start;
 	const bool made = gated ? registers.rip == gate + 2 : offset >= window.returned && offset < window.closed;
-	const bool unmade = gated ? registers.rip == gate : (offset >= window.opened && offset <= window.called) || offset == window.left;
+	const bool several = window.gave != 0;
+	const bool unmade = gated ? registers.rip == gate : (offset >= (several ? window.restart : window.opened) && offset <= window.called) ||
+		(several ? offset >= window.left && offset < window.gave : offset == window.left);
 	if ((gated && offset != window.returned) || (!made && !unmade))
 		return;
 	if (gated)
@@ -1322,8 +1479,11 @@ void NativeProcess::settle_window(pid_t task)
 		registers.orig_rax = uint64_t(-1);
 		registers.rax = uint64_t(-EINTR);
 	}
-	leave_guest_window(registers.r8);
-	if (made || (offset >= window.saved && offset != window.left)) {
+	if (!several || (offset >= window.opened && offset < window.noted) || (!gated && (offset == window.letting || offset == window.giving)))
+		leave_guest_window(registers.r8);
+	if (several)
+		leave_listed(task, registers.gs_base);
+	if (made || (offset >= window.saved && offset < window.closed)) {
 		uint64_t home[2];
 		if (!read_task(task, registers.rsp + 16, home, sizeof home))
 			throw std::runtime_error("cannot read the home space of a native task in a guest window");
@@ -1368,7 +1528,7 @@ bool NativeProcess::read_alone(uint64_t address, void *into, size_t size) const
 	for (size_t offset = 0; offset < size;) {
 		const iovec local{static_cast<uint8_t *>(into) + offset, size - offset};
 		const iovec remote{reinterpret_cast<void *>(address + offset), size - offset};
-		CallCycles::instance().copied();
+		CallCycles::instance().copied(address + offset);
 		const auto copied = process_vm_readv(task, &local, 1, &remote, 1, 0);
 		if (copied < 0 && errno == EINTR)
 			continue;
@@ -1386,11 +1546,16 @@ bool NativeProcess::write_alone(uint64_t address, const void *from, size_t size)
 			std::memcpy(shared, from, size);
 			return true;
 		}
+	return copy_alone(address, from, size);
+}
+
+bool NativeProcess::copy_alone(uint64_t address, const void *from, size_t size)
+{
 	const pid_t task = state->memory_reader();
 	for (size_t offset = 0; offset < size;) {
 		const iovec local{const_cast<uint8_t *>(static_cast<const uint8_t *>(from)) + offset, size - offset};
 		const iovec remote{reinterpret_cast<void *>(address + offset), size - offset};
-		CallCycles::instance().copied();
+		CallCycles::instance().copied(address + offset);
 		const auto copied = process_vm_writev(task, &local, 1, &remote, 1, 0);
 		if (copied < 0 && errno == EINTR)
 			continue;
@@ -1415,7 +1580,7 @@ void NativeProcess::write_memory(uint64_t address, std::span<const uint8_t> byte
 		}
 		const iovec local{const_cast<uint8_t *>(bytes.data() + offset), count};
 		const iovec remote{reinterpret_cast<void *>(address + offset), count};
-		CallCycles::instance().copied();
+		CallCycles::instance().copied(address + offset);
 		const auto copied = process_vm_writev(state->memory_reader(), &local, 1, &remote, 1, 0);
 		if (copied < 0 && errno == EINTR) continue;
 		if (copied <= 0)
@@ -1498,7 +1663,7 @@ uint64_t NativeProcess::memory_syscall(uint64_t number, uint64_t a1, uint64_t a2
 		const uint64_t arguments[] = {number, a1, a2, a3, a4, a5, a6};
 		const uint64_t result = run_in_stub(state->atomic_gate + served_stub::gate_offset(raven_gate_request_syscall), arguments);
 		if (result >= uint64_t(-4095))
-			throw std::runtime_error("native syscall: " + std::string(std::strerror(static_cast<int>(-result))));
+			throw GuestCallRefused("native", static_cast<int>(-result));
 		return result;
 	}
 	return owned_call(0, 0, number, a1, a2, a3, a4, a5, a6);
@@ -1511,7 +1676,9 @@ void NativeProcess::start_agent()
 	// The agent's system calls are made outside the gate, which the filter stops; under the agent, Syscall User Dispatch takes its place.
 	if (state->seccomp)
 		throw std::runtime_error("the agent cannot start under the system call filter");
-	const auto code = agent::code();
+	std::vector<uint8_t> code(agent::code().begin(), agent::code().end());
+	spin::fit(code, agent::handler_rounds());
+	spin::fit(code, agent::service_rounds());
 	if (code.size() > 4096)
 		throw std::runtime_error("the agent does not fit its page");
 	const uint64_t page = map_memory(4096, PROT_READ | PROT_WRITE);
@@ -1539,6 +1706,14 @@ void NativeProcess::start_agent()
 	state->agent_page = page;
 	state->agent_service = static_cast<uint64_t *>([&] { std::lock_guard memory(state->memory_lock); return state->shared_views.at(block)->host; }());
 	state->agent_task = pid_t(task);
+	if (!warm_waiting())
+		return;
+	state->agent_service[agent::service_block::calm] = 1;
+	warm_when_ready([&held = *state] {
+		__atomic_store_n(&held.agent_service[agent::service_block::calm], uint64_t(0), __ATOMIC_RELAXED);
+		for (const auto &slot : held.agent_slots)
+			__atomic_store_n(&slot.room.block[agent::calm], uint64_t(0), __ATOMIC_RELAXED);
+	});
 }
 
 NativeProcess::AgentRoom NativeProcess::agent_room()
@@ -1587,6 +1762,7 @@ NativeProcess::AgentRoom NativeProcess::agent_room()
 	room.slot = slot;
 	uint64_t *const block = room.block;
 	std::memset(block, 0, 4096);
+	block[agent::calm] = warm_waiting();
 	// The handler finds the block from its stack pointer: the stack lies on a boundary of its size and names the block first.
 	if (room.stack_guest % agent::stack_size)
 		throw std::runtime_error("the agent's signal stack is not aligned to its size");
@@ -1763,6 +1939,18 @@ uint64_t NativeProcess::agent_calls() const
 	return state->agent_calls;
 }
 
+NativeProcess::AgentHold NativeProcess::hold_agent()
+{
+	// On one processor the thread would only keep the runtime from running, and a start prepared ahead of its request is in no hurry.
+	static const bool alone = std::thread::hardware_concurrency() < 2;
+	if (!state->agent_task || alone || warm_waiting())
+		return AgentHold();
+	auto *const count = reinterpret_cast<uint32_t *>(&state->agent_service[agent::service_block::held]);
+	if (!__atomic_fetch_add(count, 1, __ATOMIC_ACQ_REL))
+		::syscall(SYS_futex, &state->agent_service[agent::service_block::state], FUTEX_WAKE, 1, nullptr, nullptr, 0);
+	return AgentHold(count);
+}
+
 uint64_t NativeProcess::agent_syscall(uint64_t number, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6)
 {
 	namespace word = agent::service_block;
@@ -1776,6 +1964,12 @@ uint64_t NativeProcess::agent_syscall(uint64_t number, uint64_t a1, uint64_t a2,
 	std::memcpy(&service[word::arguments], arguments, sizeof arguments);
 	__atomic_store_n(progress, word::waiting, __ATOMIC_RELEASE);
 	::syscall(SYS_futex, progress, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+	// Most calls take a few microseconds, less than going to sleep for them does. A start prepared ahead of its request is in no hurry. An
+	// operation of several calls waits for the slower ones as well: a sleep takes ten times as long as they do.
+	static const bool alone = std::thread::hardware_concurrency() < 2;
+	const unsigned most = __atomic_load_n(reinterpret_cast<const uint32_t *>(&service[word::held]), __ATOMIC_RELAXED) ? 1000 : 400;
+	for (unsigned looks = alone || warm_waiting() ? 0 : spin::rounds(most); looks && __atomic_load_n(progress, __ATOMIC_ACQUIRE) != word::done; --looks)
+		__builtin_ia32_pause();
 	const timespec slice{0, 100'000'000};
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
 	while (__atomic_load_n(progress, __ATOMIC_ACQUIRE) != word::done) {
@@ -1786,7 +1980,7 @@ uint64_t NativeProcess::agent_syscall(uint64_t number, uint64_t a1, uint64_t a2,
 	const uint64_t result = service[word::result];
 	__atomic_store_n(progress, word::idle, __ATOMIC_RELAXED);
 	if (result >= uint64_t(-4095))
-		throw std::runtime_error("agent syscall: " + std::string(std::strerror(static_cast<int>(-result))));
+		throw GuestCallRefused("agent", static_cast<int>(-result));
 	return result;
 }
 
@@ -1872,16 +2066,32 @@ static uint64_t low_gap(pid_t pid, uint64_t size, uint64_t limit)
 	return candidate < limit && limit - candidate >= size ? candidate : 0;
 }
 
+// Where the next allocation of a 32-bit program goes; one that no gap is left for is refused before anything is mapped, since the
+// system's own choice would lie above 4 GiB.
+static uint64_t low_place(pid_t pid, uint64_t size, uint64_t limit)
+{
+	const auto place = low_gap(pid, size, limit);
+	if (!place)
+		throw std::bad_alloc();
+	return place;
+}
+
 uint64_t NativeProcess::map_memory(size_t size, int protection, uint64_t address)
+{
+	return map_pages(size, protection, address, std::nullopt);
+}
+
+uint64_t NativeProcess::map_pages(size_t size, int protection, uint64_t address, std::optional<uint64_t> stored)
 {
 	std::lock_guard memory(state->memory_lock);
 	state->trap_page.clear();
 	state->require_memory();
 	memory_range(address, size, protection, state->limit());
 	state->allocations.reserve(state->allocations.size() + 1);
-	const auto hint = address ? address : state->mode == NativeMode::x86 ? low_gap(state->memory_reader(), size, state->limit()) : 0;
+	const auto hint = address ? address : state->mode == NativeMode::x86 ? low_place(state->memory_reader(), size, state->limit()) : 0;
 	const auto mapped = memory_syscall(SYS_mmap, hint, size, static_cast<uint64_t>(protection),
-		MAP_PRIVATE | MAP_ANONYMOUS | (protection == PROT_NONE ? MAP_NORESERVE : 0) | (hint ? MAP_FIXED_NOREPLACE : 0), uint64_t(-1));
+		(stored ? MAP_SHARED : MAP_PRIVATE | MAP_ANONYMOUS | (protection == PROT_NONE ? MAP_NORESERVE : 0)) | (hint ? MAP_FIXED_NOREPLACE : 0),
+		stored ? state->guest_store : uint64_t(-1), stored.value_or(0));
 	if ((address && mapped != address) || mapped >= state->limit() || size > state->limit() - mapped) {
 		state->child->stop();
 		throw std::runtime_error("host returned an invalid native allocation address");
@@ -1890,6 +2100,23 @@ uint64_t NativeProcess::map_memory(size_t size, int protection, uint64_t address
 	++state->mapping_changes;
 	state->allocations.emplace_back(mapped, size);
 	return mapped;
+}
+
+NativeProcess::StoredPages NativeProcess::store_pages(size_t size)
+{
+	std::lock_guard memory(state->memory_lock);
+	state->require_memory();
+	open_store();
+	return {state->store.descriptor, uint64_t(state->store_part(size))};
+}
+
+uint64_t NativeProcess::map_stored(uint64_t offset, size_t size)
+{
+	std::lock_guard memory(state->memory_lock);
+	state->trap_page.clear();
+	state->require_memory();
+	memory_range(0, size, PROT_READ | PROT_WRITE, state->limit());
+	return map_view(state->guest_store, size, offset, 0);
 }
 
 uint64_t NativeProcess::map_shared(int descriptor, size_t size, uint64_t offset, uint64_t address)
@@ -1905,9 +2132,8 @@ uint64_t NativeProcess::map_descriptor(int descriptor, size_t size, uint64_t off
 	const auto flags = fcntl(descriptor, F_GETFL);
 	if (flags == -1 || (flags & O_ACCMODE) != O_RDWR || (offset & 4095) || offset > INT64_MAX || size > INT64_MAX - offset)
 		throw std::runtime_error("invalid native mapping descriptor or offset");
-	// map_file reserves one allocation granule more than the view, after a scratch page that can take the first granule of the same gap;
-	// without that room an x86 guest's reservation lands above 4 GiB and stops the process.
-	if (optional && state->mode == NativeMode::x86 && !low_gap(state->memory_reader(), size + 0x20000, state->limit()))
+	// map_file takes a scratch page first, which can take the first granule of the gap the view would go in.
+	if (optional && state->mode == NativeMode::x86 && !low_gap(state->memory_reader(), size + 0x10000, state->limit()))
 		return 0;
 	auto view = std::make_unique<State::SharedView>();
 	view->size = size;
@@ -1957,6 +2183,42 @@ uint64_t NativeProcess::receive_descriptor(int descriptor, uint64_t scratch)
 	return uint64_t(received);
 }
 
+// Windows places views on the 64 KiB allocation granularity and programs round view addresses down to it, so a view starts on such a
+// boundary, which the kernel does not choose by itself: 64-bit programs get their views one after another from a place where nothing else
+// is put, and a view that finds something there all the same goes further on.
+uint64_t NativeProcess::map_view(uint64_t guest_descriptor, size_t size, uint64_t offset, uint64_t address)
+{
+	constexpr uint64_t granularity = 0x10000, further = uint64_t(1) << 36, last = 0x600000000000;
+	state->allocations.reserve(state->allocations.size() + 1);
+	const bool chosen = !address && state->mode != NativeMode::x86;
+	if (!address && !chosen)
+		address = low_place(state->memory_reader(), size, state->limit());
+	uint64_t mapped = 0;
+	for (unsigned tries = 0; !mapped; ++tries) {
+		if (state->next_view + size > last)
+			state->next_view = State::first_view;
+		const uint64_t place = chosen ? state->next_view : address;
+		try {
+			mapped = memory_syscall(SYS_mmap, place, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, guest_descriptor, offset);
+		} catch (const GuestCallRefused &refusal) {
+			if (!chosen || refusal.error != EEXIST || tries == 8)
+				throw;
+			state->next_view += further;
+			continue;
+		}
+		if (mapped != place) {
+			state->child->stop();
+			throw std::runtime_error("host returned an invalid shared mapping address");
+		}
+		if (chosen)
+			state->next_view += (size + 2 * granularity - 1) & ~(granularity - 1);
+	}
+	state->mappings.insert_or_assign(mapped, ImageMapping{mapped, size, 0, PROT_READ | PROT_WRITE});
+	++state->mapping_changes;
+	state->allocations.emplace_back(mapped, size);
+	return mapped;
+}
+
 uint64_t NativeProcess::map_file(int descriptor, size_t size, uint64_t offset, bool transfer, uint64_t address)
 {
 	std::lock_guard memory(state->memory_lock);
@@ -1964,11 +2226,12 @@ uint64_t NativeProcess::map_file(int descriptor, size_t size, uint64_t offset, b
 	state->require_memory();
 	memory_range(0, size, PROT_READ | PROT_WRITE, state->limit());
 	state->allocations.reserve(state->allocations.size() + 1);
+	const auto awake = hold_agent();
 	const auto path = "/proc/" + std::to_string(getpid()) + "/fd/" + std::to_string(descriptor);
 	std::vector<uint8_t> name(path.begin(), path.end());
 	name.push_back(0);
 	const auto scratch = map_memory(4096, PROT_READ | PROT_WRITE);
-	uint64_t guest_descriptor = uint64_t(-1);
+	uint64_t guest_descriptor = uint64_t(-1), mapped = 0;
 	try {
 		if (transfer) {
 			guest_descriptor = receive_descriptor(descriptor, scratch);
@@ -1977,36 +2240,15 @@ uint64_t NativeProcess::map_file(int descriptor, size_t size, uint64_t offset, b
 			// Reopen only the host-owned memfd; guest code never executes the Linux syscall.
 			guest_descriptor = memory_syscall(SYS_openat, uint64_t(AT_FDCWD), scratch, O_RDWR | O_CLOEXEC);
 		}
-		// Windows places views on the 64 KiB allocation granularity and programs round view addresses down to it, so a view starts on
-		// such a boundary: a reservation one granule larger is made, the file is mapped over its aligned part and the slack is returned.
-		// A view asked for at an address goes exactly there and needs no slack.
-		const uint64_t granularity = address ? 0 : 0x10000;
-		const auto hint = address ? address : state->mode == NativeMode::x86 ? low_gap(state->memory_reader(), size + granularity, state->limit()) : 0;
-		const auto reserved = memory_syscall(SYS_mmap, hint, size + granularity, PROT_NONE,
-			MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (hint ? MAP_FIXED_NOREPLACE : 0), uint64_t(-1), 0);
-		if (reserved >= state->limit() || size + granularity > state->limit() - reserved || (address && reserved != address)) {
-			state->child->stop();
-			throw std::runtime_error("host returned an invalid shared mapping address");
-		}
-		const uint64_t aligned = granularity ? (reserved + granularity - 1) & ~(granularity - 1) : reserved;
-		const auto mapped = memory_syscall(SYS_mmap, aligned, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, guest_descriptor, offset);
-		if (mapped != aligned) {
-			state->child->stop();
-			throw std::runtime_error("host returned an invalid shared mapping address");
-		}
-		if (aligned > reserved)
-			memory_syscall(SYS_munmap, reserved, aligned - reserved);
-		if (reserved + size + granularity > aligned + size)
-			memory_syscall(SYS_munmap, aligned + size, reserved + size + granularity - aligned - size);
+		mapped = map_view(guest_descriptor, size, offset, address);
 		memory_syscall(SYS_close, guest_descriptor, 0);
 		guest_descriptor = uint64_t(-1);
 		unmap_memory(scratch);
-		state->mappings.insert_or_assign(mapped, ImageMapping{mapped, size, 0, PROT_READ | PROT_WRITE});
-		++state->mapping_changes;
-		state->allocations.emplace_back(mapped, size);
 		return mapped;
 	} catch (...) {
 		try {
+			if (mapped)
+				unmap_memory(mapped);
 			if (guest_descriptor != uint64_t(-1))
 				memory_syscall(SYS_close, guest_descriptor, 0);
 			unmap_memory(scratch);
@@ -2119,6 +2361,40 @@ void NativeProcess::unmap_memory(uint64_t address)
 	state->allocations.erase(owned);
 }
 
+uint64_t NativeProcess::lend_memory(size_t size)
+{
+	{
+		std::lock_guard memory(state->memory_lock);
+		const auto free = std::find_if(state->unlent.rbegin(), state->unlent.rend(), [size](const auto &block) { return block.second == size; });
+		if (free != state->unlent.rend()) {
+			const uint64_t address = free->first;
+			state->unlent.erase(std::next(free).base());
+			return address;
+		}
+	}
+	// The runtime reads and writes these pages through a view of its own.
+	const int descriptor = memfd_create("raven-lent", MFD_CLOEXEC);
+	const struct Close { int descriptor; ~Close() { ::close(descriptor); } } close_after{descriptor};
+	if (descriptor < 0 || ftruncate(descriptor, off_t(size)) != 0)
+		return map_memory(size, PROT_READ | PROT_WRITE);
+	return map_descriptor(descriptor, size);
+}
+
+void NativeProcess::return_memory(uint64_t address)
+{
+	{
+		std::lock_guard memory(state->memory_lock);
+		const auto owned = std::find_if(state->allocations.begin(), state->allocations.end(), [&](const auto &allocation) {
+			return allocation.first == address;
+		});
+		if (owned != state->allocations.end() && state->unlent.size() < 16) {
+			state->unlent.push_back(*owned);
+			return;
+		}
+	}
+	unmap_memory(address);
+}
+
 bool NativeProcess::memory_available(uint64_t address, size_t size) const
 {
 	std::lock_guard memory(state->memory_lock);
@@ -2169,6 +2445,20 @@ void NativeProcess::discard_memory(uint64_t address, size_t size)
 		throw std::runtime_error("cannot discard native shared memory");
 }
 
+void NativeProcess::open_store()
+{
+	if (state->store.descriptor >= 0)
+		return;
+	State::SharedFile made;
+	made.descriptor = memfd_create("raven-private-store", MFD_CLOEXEC);
+	if (made.descriptor < 0 || ftruncate(made.descriptor, State::longest_store) != 0)
+		throw std::runtime_error("cannot create native private memory");
+	const auto scratch = map_memory(4096, PROT_READ | PROT_WRITE);
+	state->guest_store = receive_descriptor(made.descriptor, scratch);
+	unmap_memory(scratch);
+	std::swap(state->store.descriptor, made.descriptor);
+}
+
 void NativeProcess::share_memory(uint64_t address, size_t size)
 {
 	std::lock_guard memory(state->memory_lock);
@@ -2178,30 +2468,52 @@ void NativeProcess::share_memory(uint64_t address, size_t size)
 	const auto owned = std::find(state->allocations.begin(), state->allocations.end(), std::pair<uint64_t, uint64_t>(address, size));
 	if (owned == state->allocations.end() || state->shared_views.contains(address) || !has_protection(address, size, PROT_NONE))
 		throw std::runtime_error("native shared memory requires an untouched reservation");
-	State::SharedFile file;
-	auto view = State::private_view(size, file);
-	const auto scratch = map_memory(4096, PROT_READ | PROT_WRITE);
-	uint64_t guest_file = uint64_t(-1);
+	open_store();
+	auto view = state->store_view(size);
+	if (memory_syscall(SYS_mmap, address, size, PROT_NONE, MAP_SHARED | MAP_FIXED, state->guest_store, uint64_t(view->offset)) != address) {
+		state->child->stop();
+		throw std::runtime_error("host returned an invalid shared memory address");
+	}
+	state->shared_views.emplace(address, std::move(view));
+}
+
+uint64_t NativeProcess::map_shared_memory(size_t size, int protection)
+{
+	std::lock_guard memory(state->memory_lock);
+	state->require_memory();
+	memory_range(0, size, protection, state->limit());
+	if (protection == (PROT_READ | PROT_WRITE)) {
+		const auto spare = std::find_if(state->spare_views.begin(), state->spare_views.end(), [size](const auto &block) { return block.second == size; });
+		if (spare != state->spare_views.end()) {
+			const uint64_t address = spare->first;
+			state->spare_views.erase(spare);
+			return address;
+		}
+	}
+	open_store();
+	auto view = state->store_view(size);
+	const auto address = map_pages(size, protection, 0, uint64_t(view->offset));
 	try {
-		guest_file = receive_descriptor(file.descriptor, scratch);
-		if (memory_syscall(SYS_mmap, address, size, PROT_NONE, MAP_SHARED | MAP_FIXED, guest_file, 0) != address) {
-			state->child->stop();
-			throw std::runtime_error("host returned an invalid shared memory address");
-		}
 		state->shared_views.emplace(address, std::move(view));
-		memory_syscall(SYS_close, guest_file, 0);
-		guest_file = uint64_t(-1);
-		unmap_memory(scratch);
 	} catch (...) {
-		try {
-			if (guest_file != uint64_t(-1))
-				memory_syscall(SYS_close, guest_file, 0);
-			unmap_memory(scratch);
-		} catch (...) {
-			state->child->stop();
-		}
+		unmap_memory(address);
 		throw;
 	}
+	return address;
+}
+
+void NativeProcess::return_shared_memory(uint64_t address)
+{
+	std::lock_guard memory(state->memory_lock);
+	const auto view = state->shared_views.find(address);
+	if (view == state->shared_views.end() || state->spare_views.size() >= 16 || !has_protection(address, view->second->size, PROT_READ | PROT_WRITE)) {
+		unmap_memory(address);
+		return;
+	}
+	std::erase_if(state->queued_blocks, [address](const auto &entry) { return entry.first == address; });
+	state->served_owners.erase(static_cast<uint64_t *>(view->second->host));
+	std::memset(view->second->host, 0, view->second->size);
+	state->spare_views.emplace_back(address, view->second->size);
 }
 
 void NativeProcess::map_image(LoadedImage &image)
@@ -2213,6 +2525,7 @@ void NativeProcess::map_image(LoadedImage &image)
 	memory_range(base, size, PROT_NONE, state->limit());
 	const auto mappings = image.mappings();
 	state->image_allocations.reserve(state->image_allocations.size() + 1);
+	const auto awake = hold_agent();
 	const auto path = "/proc/" + std::to_string(getpid()) + "/fd/" + std::to_string(image.descriptor());
 	std::vector<uint8_t> name(path.begin(), path.end());
 	name.push_back(0);
@@ -2241,6 +2554,7 @@ void NativeProcess::map_image(LoadedImage &image)
 			state->mappings.insert_or_assign(mapping.address, mapping);
 			++state->mapping_changes;
 		state->image_allocations.emplace_back(base, size);
+		state->share_image(image);
 	} catch (...) {
 		try {
 			if (mapped)
@@ -2267,6 +2581,7 @@ void NativeProcess::unmap_image(uint64_t address)
 		throw std::runtime_error("native image release requires a dynamically mapped image base");
 	const uint64_t end = address + owned->second;
 	memory_syscall(SYS_munmap, address, owned->second);
+	state->shared_views.erase(state->shared_views.lower_bound(address), state->shared_views.lower_bound(end));
 	state->mappings.erase(state->mappings.lower_bound(address), state->mappings.lower_bound(end));
 	++state->mapping_changes;
 	state->api_traps.erase(state->api_traps.lower_bound(address), state->api_traps.lower_bound(end));
@@ -2320,6 +2635,7 @@ void NativeProcess::end_call()
 	state->side().awaiting_api=false;
 	state->side().awaiting_syscall=false;
 	state->side().translated_words.reset();
+	state->side().outer_translated.clear();
 }
 
 uint64_t NativeProcess::return_gate() const
@@ -2339,22 +2655,22 @@ bool NativeProcess::callback_in_stub(size_t index) const
 	return state->side().callbacks[index].registers.orig_rax == stub_callback;
 }
 
-// Leaves a request for the guest that waits for `call` in its stub.
-static void leave_request(const WaitingCall &call, uint64_t stub, uint64_t function, std::span<const uint64_t> arguments)
+// Leaves a request for the guest that waits in the stub of its call.
+static void leave_request(uint64_t *block, uint64_t stub, uint64_t function, std::span<const uint64_t> arguments)
 {
-	uint64_t *const slots = call.block + request_slot;
+	uint64_t *const slots = block + request_slot;
 	slots[0] = stub;
 	slots[1] = function;
 	for (size_t index = 0; index < request_arguments; ++index)
 		slots[2 + index] = index < arguments.size() ? arguments[index] : 0;
-	call.block[11] = 3;
+	block[11] = 3;
 }
 
 uint64_t NativeProcess::run_in_stub(uint64_t function, std::span<const uint64_t> arguments)
 {
 	// A routine of the runtime's own, which calls nothing: the guest runs it and waits again, and this thread waits for it meanwhile.
 	const uint64_t stub = waiting.trap - state->served_stub_size;
-	leave_request(waiting, stub, function, arguments);
+	leave_request(waiting.block, stub, function, arguments);
 	__atomic_store_n(&waiting.block[0], uint64_t(0), __ATOMIC_RELEASE);
 	if (waiting.held) {
 		if (agent::request(state->guest_resume(), waiting.task, nullptr, nullptr) == -1)
@@ -2559,6 +2875,7 @@ NativeThreadState NativeProcess::new_thread(uint64_t stack_top, uint64_t teb)
 	state->require_stopped();
 	NativeThreadState thread{};
 	thread.context = context();
+	clear_vectors(thread.context.xstate);
 	if (state->mode == NativeMode::x86) {
 		// Every thread owns an LDT entry, so a switch only reloads registers.
 		const uint32_t entry = state->ldt_entries++;
@@ -2573,6 +2890,8 @@ NativeThreadState NativeProcess::new_thread(uint64_t stack_top, uint64_t teb)
 	thread.stack_top = stack_top;
 	if (parallel() && state->served_handler)
 		make_served_block(teb, thread.served_guest, thread.served_block);
+	else if (state->served_guest32)
+		place_served_block(teb, state->served_guest32);
 	// A guest whose tasks are in the agent's hands has its threads started by the agent, untraced; any host thread can drive them.
 	if (parallel())
 		thread.task = state->agent_holds ? agent_thread(stack_top) : state->child->clone_task(stack_top);
@@ -2631,6 +2950,40 @@ void NativeProcess::set_concurrent_queued(std::function<std::optional<uint64_t>(
 	state->concurrent_queued = std::move(alone);
 }
 
+bool NativeProcess::set_drawing(Drawing draw)
+{
+	// A host thread that sleeps while its guest runs hears of a drawing through its bell alone.
+	if (!parallel() || state->mode != NativeMode::x64 || !agent::bells())
+		return false;
+	std::lock_guard memory(state->memory_lock);
+	state->drawing = std::move(draw);
+	for (const auto &[block, teb] : state->served_owners)
+		block[DrawingQueue::present] = block[DrawingQueue::enabled] = 1;
+	return true;
+}
+
+bool NativeProcess::draw_left(uint64_t *block, bool alone)
+{
+	if (!block || !block[DrawingQueue::present])
+		return true;
+	uint64_t tail = block[DrawingQueue::tail];
+	if (__atomic_load_n(&block[DrawingQueue::head], __ATOMIC_ACQUIRE) == tail)
+		return true;
+	bool given = false;
+	return state->drawing([&]() -> const uint64_t * {
+		// The guest may use a record again once the next one is asked for.
+		if (std::exchange(given, false))
+			__atomic_store_n(&block[DrawingQueue::tail], ++tail, __ATOMIC_RELEASE);
+		const uint64_t head = __atomic_load_n(&block[DrawingQueue::head], __ATOMIC_ACQUIRE);
+		if (head == tail)
+			return nullptr;
+		if (head - tail > DrawingQueue::capacity)
+			throw std::runtime_error("a thread's drawing exceeds its ring");
+		given = true;
+		return block + DrawingQueue::records + (tail % DrawingQueue::capacity) * DrawingQueue::words;
+	}, alone);
+}
+
 void NativeProcess::set_concurrent_service(std::function<std::optional<uint64_t>(uint64_t, uint64_t, const uint64_t *)> alone)
 {
 	state->concurrent_service = std::move(alone);
@@ -2681,21 +3034,74 @@ bool NativeProcess::serve_service_alone(pid_t task)
 	return true;
 }
 
-bool NativeProcess::serve_alone(uint64_t *block)
+// The call this host thread serves beside the turn while its guest runs in the stub, and whether the guest did something for it.
+struct ServedBeside {
+	uint64_t *block = nullptr;
+	uint64_t stub = 0;
+	bool asked = false;
+};
+static thread_local ServedBeside served_beside;
+
+std::optional<int64_t> NativeProcess::transfer_beside(bool write, int descriptor, uint64_t address, size_t size)
+{
+	auto &call = served_beside;
+	if (!call.block || !state->agent_task || state->mode != NativeMode::x64)
+		return std::nullopt;
+	const pid_t task = state->child->pid();
+	const uint64_t arguments[]{uint64_t(write ? SYS_write : SYS_read), uint64_t(descriptor), address, size};
+	leave_request(call.block, call.stub, state->agent_page + agent::transfer(), arguments);
+	call.asked = true;
+	__atomic_store_n(&call.block[0], uint64_t(0), __ATOMIC_RELEASE);
+	// No system writes 16 bytes in a nanosecond, so a long write leaves this thread nothing to look at for at least that time, and the
+	// processor's other half to the guest. A sleep as short as that needs a timer that is not rounded up.
+	if (constexpr size_t longest_spun = 512 << 10; write && size >= longest_spun) {
+		static thread_local const int exact = ::prctl(PR_SET_TIMERSLACK, 1UL);
+		if (!exact)
+			std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<size_t>(size / 16, 1000000)));
+	}
+	for (unsigned looks = 1; __atomic_load_n(&call.block[0], __ATOMIC_ACQUIRE) != call.stub + 1; ++looks) {
+		__builtin_ia32_pause();
+		if (looks % 256)
+			continue;
+		// A stub that had waited too long before the request came stands at its own breakpoint, and goes on from there.
+		int status = 0;
+		if (agent::wait(task, &status, WNOHANG | __WALL) == task) {
+			if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP || agent::request(state->guest_resume(), task, nullptr, nullptr) == -1)
+				throw std::runtime_error("a native guest stopped while it read or wrote a file");
+		} else if (looks >= 16384) {
+			// The bytes come from a disk.
+			std::this_thread::sleep_for(std::chrono::microseconds(50));
+		}
+	}
+	return int64_t(call.block[request_slot + 1]);
+}
+
+bool NativeProcess::serve_alone(uint64_t *block, bool stopped)
 {
 	if (!block || !state->concurrent_served)
 		return false;
 	const uint64_t stub = __atomic_load_n(&block[0], __ATOMIC_ACQUIRE);
+	// What the thread drew before the call comes first; the guest may have left nothing else, and goes on.
+	if (!draw_left(block, true))
+		return false;
+	if (!stub)
+		return true;
 	// A completion (the low bit) goes the usual way. The guest spins in its stub, served or called, and takes the answer as from any.
-	if (!stub || (stub & 1))
+	if (stub & 1)
 		return false;
 	// The calls the thread queued before this one come first; one that needs the turn leaves this one to the turn, which drains them.
 	if (block[ServedQueue::enabled] && !drain_queued_alone(block))
 		return false;
 	const uint64_t since = __rdtsc();
+	served_beside = stopped ? ServedBeside{} : ServedBeside{block, stub};
 	const auto result = state->concurrent_served(stub, block + 1);
-	if (!result)
+	const bool asked = std::exchange(served_beside, {}).asked;
+	if (!result) {
+		// The guest is back in its stub after what it did; the call is still to be served.
+		if (asked)
+			__atomic_store_n(&block[0], stub, __ATOMIC_RELEASE);
 		return false;
+	}
 	block[10] = *result;
 	block[11] = 0;
 	auto &cycles = CallCycles::instance();
@@ -2731,7 +3137,7 @@ bool NativeProcess::serve_stopped_alone(pid_t task, int status, uint64_t *block,
 		return true;
 	}
 	if ((stub & 1) || agent::request(PTRACE_GETREGS, task, nullptr, &registers) == -1 || registers.rip != stub + served_stub::wait() + 1 ||
-		!serve_alone(block))
+		!serve_alone(block, true))
 		return false;
 	if (held && held())
 		return false;
@@ -2763,23 +3169,27 @@ int NativeProcess::wait_task(pid_t task, std::chrono::steady_clock::time_point d
 	static std::atomic<unsigned> polling{0};
 	static const unsigned pollers = std::max(1u, std::thread::hardware_concurrency() / 2);
 	struct Poller {
-		const bool polls = polling.fetch_add(1, std::memory_order_relaxed) < pollers;
+		const bool polls = polling.fetch_add(1, std::memory_order_relaxed) < pollers && !warm_waiting();
 		~Poller() { polling.fetch_sub(1, std::memory_order_relaxed); }
 	} poller;
-	// A thread whose guest went on by itself the last times polls less before it sleeps, down to a few looks, and one whose guest
-	// called or stopped while it polled goes back to polling for long: the polls of a guest that computes are processor time taken
-	// from the guests that run.
-	static thread_local unsigned patience = 200;
-	const auto came = [&](int result) {
-		patience = std::min(200u, patience * 2);
-		return result;
-	};
+	// A call that comes at all while its host thread watches comes at once: polling for longer than the sleep and the wake it would save
+	// take, some microseconds, opened no program sooner and took processor time from the guests that run. A guest that left a drawing
+	// draws again soon, and each sleep in between may move its host thread to a processor that shares its core.
+	static thread_local bool drew = false;
+	const unsigned most = std::exchange(drew, false) ? 60 : 3;
+	const unsigned rounds = spin::rounds(64);
 	const uint32_t *const stop = block ? agent::stop_word(task) : nullptr;
-	for (unsigned polls = poller.polls ? 200 - patience : 199;; ++polls) {
-		if (block && polls < 200)
-			for (unsigned looks = 0; looks < 64; ++looks) {
-				if (__atomic_load_n(&block[0], __ATOMIC_ACQUIRE))
-					return came(-4);
+	// A drawing the guest left counts as a call: the calling thread draws it while the guest goes on.
+	const bool draws = block && block[DrawingQueue::present];
+	const auto left = [&] {
+		drew = draws && __atomic_load_n(&block[DrawingQueue::head], __ATOMIC_SEQ_CST) != block[DrawingQueue::tail];
+		return drew || __atomic_load_n(&block[0], __ATOMIC_SEQ_CST);
+	};
+	for (unsigned polls = poller.polls ? 0 : most - 1;; ++polls) {
+		if (block && polls < most)
+			for (unsigned looks = 0; looks < rounds; ++looks) {
+				if (left())
+					return -4;
 				if (stop && __atomic_load_n(stop, __ATOMIC_ACQUIRE) == agent::posted)
 					break;
 				__builtin_ia32_pause();
@@ -2792,12 +3202,12 @@ int NativeProcess::wait_task(pid_t task, std::chrono::steady_clock::time_point d
 		// one side or rung by the other.
 		static_assert(served_stub::bell * 8 == 160 && served_stub::ring * 8 == 168 && served_stub::bell > ServedQueue::gl_elements &&
 			served_stub::ring < ServedQueue::records, "the stub's offsets of the bell are written into its code");
-		const uint64_t ring = block && polls >= 200 && agent::bells() ? agent::ring(task) : 0;
+		const uint64_t ring = block && polls >= most && agent::bells() ? agent::ring(task) : 0;
 		if (ring) {
 			auto *const words = const_cast<uint64_t *>(block);
 			__atomic_store_n(&words[served_stub::bell], uint64_t(1), __ATOMIC_RELAXED);
 			__atomic_store_n(&words[served_stub::ring], ring, __ATOMIC_SEQ_CST);
-			if (__atomic_load_n(&block[0], __ATOMIC_SEQ_CST))
+			if (left())
 				result = -1, errno = EINTR;
 			else
 				result = agent::wait(task, &status, __WALL, reinterpret_cast<uint32_t *>(&words[served_stub::bell]));
@@ -2806,22 +3216,37 @@ int NativeProcess::wait_task(pid_t task, std::chrono::steady_clock::time_point d
 			__atomic_store_n(&words[served_stub::bell], uint64_t(0), __ATOMIC_RELEASE);
 			errno = error;
 		} else {
-			result = agent::wait(task, &status, polls < 200 ? WNOHANG | __WALL : __WALL);
+			// A host thread without a bell would not hear of a drawing: the guest makes its calls while it sleeps.
+			auto *const enabled = draws && polls >= most ? const_cast<uint64_t *>(&block[DrawingQueue::enabled]) : nullptr;
+			if (enabled)
+				__atomic_store_n(enabled, uint64_t(0), __ATOMIC_SEQ_CST);
+			// The stub of a 32-bit guest that finds the bell up stops at once, which wakes this thread (see raven_served_calls32).
+			auto *const up = block && polls >= most ? const_cast<uint64_t *>(&block[served_stub::bell]) : nullptr;
+			if (up)
+				__atomic_store_n(up, uint64_t(1), __ATOMIC_SEQ_CST);
+			if (up && left())
+				result = -1, errno = EINTR;
+			else
+				result = agent::wait(task, &status, polls < most ? WNOHANG | __WALL : __WALL);
+			const int error = errno;
+			if (up)
+				__atomic_store_n(up, uint64_t(0), __ATOMIC_RELEASE);
+			if (enabled)
+				__atomic_store_n(enabled, uint64_t(1), __ATOMIC_RELEASE);
+			errno = error;
 		}
 		if (result == task)
-			return polls < 200 ? came(status) : status;
+			return status;
 		if (result == -1 && errno != EINTR)
 			throw std::runtime_error(waited_wrong("cannot wait for a native guest task", task));
-		if (block && __atomic_load_n(&block[0], __ATOMIC_ACQUIRE))
-			return came(-4);
+		if (block && left())
+			return -4;
 		if (interrupted && interrupted())
 			return -3;
 		if (std::chrono::steady_clock::now() >= deadline)
 			return -1;
-		if (polls == 199) {
+		if (polls == most - 1) {
 			// The next wait sleeps: an alarm ends it at the deadline.
-			if (poller.polls)
-				patience = std::max(4u, patience / 2);
 			const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - std::chrono::steady_clock::now()).count();
 			itimerspec alarm{};
 			alarm.it_value.tv_sec = left / 1000000000;
@@ -3233,6 +3658,11 @@ void NativeProcess::add_api_traps(std::map<uint64_t, ApiTrap> traps)
 	state->last_trap = state->api_traps.end();
 }
 
+void NativeProcess::leave_api_traps()
+{
+	state->traps_left = true;
+}
+
 NativeResult NativeProcess::call(uint64_t address, std::span<const uint64_t> arguments,
 	std::chrono::milliseconds timeout)
 {
@@ -3276,7 +3706,7 @@ NativeResult NativeProcess::callback(uint64_t address, std::span<const uint64_t>
 		origin.registers.orig_rax = stub_callback;
 		state->side().callbacks.push_back(origin);
 		state->side().callback_cleanups.push_back(state->side().pending_cleanup);
-		leave_request(waiting, waiting.trap - state->served_stub_size, address, arguments);
+		leave_request(waiting.block, waiting.trap - state->served_stub_size, address, arguments);
 		while (!outer_calls.empty() && outer_calls.back().depth >= state->side().callbacks.size())
 			outer_calls.pop_back();
 		outer_calls.push_back({waiting, state->side().callbacks.size()});
@@ -3551,6 +3981,11 @@ NativeResult NativeProcess::resume_task(std::chrono::milliseconds timeout)
 			if (status == -4) {
 				// The guest left a call in its block and waits for the answer without having stopped.
 				const uint64_t stub = __atomic_load_n(&block[0], __ATOMIC_ACQUIRE);
+				draw_left(block, false);
+				if (!stub) {
+					runs = true;
+					continue;
+				}
 				if (stub & 1)
 					return returned(block, stub, std::exchange(held_in_stub, false));
 				if (!held_in_stub && serve_alone(block)) {
@@ -3703,6 +4138,8 @@ NativeResult NativeProcess::resume_task(std::chrono::milliseconds timeout)
 			throw std::runtime_error("native guest exited outside the runtime boundary");
 		state->side().stopped = true;
 		drain_queued_calls(true);
+		if (parallel())
+			draw_left(state->side().served_block, false);
 		trace(PTRACE_GETREGS, child.pid(), &registers);
 		signal = WSTOPSIG(status);
 		if (parallel() && signal == SIGSTOP) {
@@ -3865,30 +4302,26 @@ void NativeProcess::set_guest_sampler(std::chrono::milliseconds period, std::fun
 	state->sampler = std::move(sampler);
 }
 
+void NativeProcess::place_served_block(uint64_t teb, uint64_t guest)
+{
+	// Raven's extended TEB holds this thread's command block beyond the Windows fields.
+	write_memory(teb + 0x1ff0, std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(&guest), 8));
+}
+
 void NativeProcess::make_served_block(uint64_t teb, uint64_t &guest, uint64_t *&host)
 {
 	std::lock_guard memory(state->memory_lock);
-	const int descriptor = memfd_create("raven-thread-calls", MFD_CLOEXEC);
-	if (descriptor < 0)
-		throw std::runtime_error("cannot create thread call block");
-	try {
-		if (ftruncate(descriptor, 4096) != 0)
-			throw std::runtime_error("cannot size thread call block");
-		guest = map_descriptor(descriptor, 4096);
-		// Raven's extended TEB holds this thread's command block beyond the Windows fields.
-		write_memory(teb + 0x1ff0, std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(&guest), 8));
-		host = static_cast<uint64_t *>(state->shared_views.at(guest)->host);
-		state->served_owners.emplace(host, teb);
-		host[request_routine] = state->request_gate;
-		if (state->mode == NativeMode::x64 && std::getenv("RAVEN_QUEUED_GRAPHICS")) {
-			host[ServedQueue::enabled] = 1;
-			state->queued_blocks.emplace_back(guest, host);
-		}
-	} catch (...) {
-		close(descriptor);
-		throw;
+	guest = map_shared_memory(state->mode == NativeMode::x64 ? DrawingQueue::block_size : 4096, PROT_READ | PROT_WRITE);
+	place_served_block(teb, guest);
+	host = static_cast<uint64_t *>(state->shared_views.at(guest)->host);
+	state->served_owners.emplace(host, teb);
+	host[request_routine] = state->request_gate;
+	if (state->drawing)
+		host[DrawingQueue::present] = host[DrawingQueue::enabled] = 1;
+	if (state->mode == NativeMode::x64 && std::getenv("RAVEN_QUEUED_GRAPHICS")) {
+		host[ServedQueue::enabled] = 1;
+		state->queued_blocks.emplace_back(guest, host);
 	}
-	close(descriptor);
 }
 
 uint64_t NativeProcess::serving_teb() const
@@ -3918,6 +4351,12 @@ bool NativeProcess::serving_queued() const
 	return state->side().serving && state->side().serving_queued;
 }
 
+void NativeProcess::set_thread_listings(uint64_t table)
+{
+	if (parallel() && state->side().served_block)
+		__atomic_store_n(&state->side().served_block[served_stub::listings], table, __ATOMIC_RELEASE);
+}
+
 void NativeProcess::set_queued_gl_elements(bool available)
 {
 	if (parallel() && state->side().served_block)
@@ -3938,7 +4377,8 @@ void NativeProcess::set_served_calls(uint64_t *block, std::vector<uint64_t> stub
 	state->served_stub_size = stub_size;
 	state->served_handler = std::move(handler);
 	if (parallel() && state->served_handler && !state->side().served_block)
-		make_served_block(context().registers.gs_base, state->side().served_guest, state->side().served_block);
+		make_served_block(state->mode == NativeMode::x86 ? state->side().fs_base : context().registers.gs_base, state->side().served_guest,
+			state->side().served_block);
 	state->poll_served = [this] {
 		if (!serve_pending())
 			return false;
@@ -3954,9 +4394,25 @@ void NativeProcess::set_served_calls(uint64_t *block, std::vector<uint64_t> stub
 	};
 }
 
+void NativeProcess::set_served_calls32(std::vector<uint64_t> stubs, std::vector<uint64_t> shared,
+	std::function<void(uint64_t)> handler)
+{
+	if (state->mode != NativeMode::x86)
+		throw std::runtime_error("32-bit served calls need a 32-bit process");
+	std::sort(shared.begin(), shared.end());
+	state->served_shared32 = std::move(shared);
+	uint64_t *block = nullptr;
+	if (!parallel()) {
+		make_served_block(state->side().fs_base, state->served_guest32, block);
+		state->child->bell = block + served_stub::bell;
+	}
+	set_served_calls(block, std::move(stubs), served_stub::size32, served_stub::size32, {}, std::move(handler));
+}
+
 void NativeProcess::set_call_stubs(std::vector<uint64_t> stubs)
 {
-	std::sort(stubs.begin(), stubs.end());
+	if (!std::is_sorted(stubs.begin(), stubs.end()))
+		std::sort(stubs.begin(), stubs.end());
 	state->call_stubs = std::move(stubs);
 }
 
@@ -3967,6 +4423,8 @@ std::array<uint64_t, 3> NativeProcess::call_counts() const
 
 bool NativeProcess::served_wait_trap(uint64_t address) const
 {
+	if (state->mode == NativeMode::x86)
+		return std::binary_search(state->served_shared32.begin(), state->served_shared32.end(), address - served_stub::calls32_wait());
 	const auto after = std::upper_bound(state->served_stubs.begin(), state->served_stubs.end(), address);
 	return after != state->served_stubs.begin() && address - *(after - 1) == state->served_wait_offset;
 }
@@ -3979,6 +4437,9 @@ bool NativeProcess::inside_served_stub() const
 	trace(PTRACE_GETREGS, state->child->pid(), &registers);
 	if (std::binary_search(state->served_yield_traps.begin(), state->served_yield_traps.end(), registers.rip - 1))
 		return false;
+	const auto shared = std::upper_bound(state->served_shared32.begin(), state->served_shared32.end(), registers.rip);
+	if (shared != state->served_shared32.begin() && registers.rip - *(shared - 1) < served_stub::calls32().size())
+		return true;
 	const auto after = std::upper_bound(state->served_stubs.begin(), state->served_stubs.end(), registers.rip);
 	return after != state->served_stubs.begin() && registers.rip - *(after - 1) < state->served_stub_size;
 }
@@ -4146,7 +4607,13 @@ bool NativeProcess::serve_pending()
 	if (stub) {
 		drain_queued_calls(true);
 		state->served_declined = false;
-		block[10] = serve_call(stub, {block[1], block[2], block[3], block[4]}, {block[6], block[7], block[8], block[9]}, block[5] + 40);
+		if (state->mode == NativeMode::x86) {
+			std::array<uint32_t, served_stub::arguments32> words;
+			std::memcpy(words.data(), &block[1], sizeof words);
+			block[10] = serve_call(stub, {words.begin(), words.end()}, {}, 0);
+		} else {
+			block[10] = serve_call(stub, {block[1], block[2], block[3], block[4]}, {block[6], block[7], block[8], block[9]}, block[5] + 40);
+		}
 		declined = std::exchange(state->served_declined, false);
 	}
 	if (state->resume_hook)
@@ -4175,18 +4642,29 @@ void NativeProcess::set_resume_hook(std::function<void()> hook)
 
 void NativeProcess::begin_translated_call(std::vector<uint64_t> words, std::array<uint64_t, 4> floats)
 {
-	if (state->side().translated_words)
-		throw std::runtime_error("a translated native call is already running");
-	state->side().translated_words = std::move(words);
-	state->side().translated_depth = state->side().callbacks.size();
-	state->side().translated_floats = floats;
-	state->side().translated_result = 0;
+	auto &side = state->side();
+	if (side.translated_words)
+		side.outer_translated.push_back({std::move(*side.translated_words), side.translated_depth, side.translated_floats, side.translated_result});
+	side.translated_words = std::move(words);
+	side.translated_depth = side.callbacks.size();
+	side.translated_floats = floats;
+	side.translated_result = 0;
 }
 
 uint64_t NativeProcess::end_translated_call()
 {
-	state->side().translated_words.reset();
-	return state->side().translated_result;
+	auto &side = state->side();
+	const auto result = side.translated_result;
+	side.translated_words.reset();
+	if (!side.outer_translated.empty()) {
+		auto &outer = side.outer_translated.back();
+		side.translated_words = std::move(outer.words);
+		side.translated_depth = outer.depth;
+		side.translated_floats = outer.floats;
+		side.translated_result = outer.result;
+		side.outer_translated.pop_back();
+	}
+	return result;
 }
 
 std::vector<uint64_t> NativeProcess::api_arguments(size_t count) const

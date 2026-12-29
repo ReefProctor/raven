@@ -3,10 +3,15 @@
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
+#include <condition_variable>
+#include <csignal>
 #include <fcntl.h>
+#include <mutex>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <system_error>
+#include <thread>
 #include <unistd.h>
 
 namespace raven {
@@ -61,28 +66,33 @@ std::optional<ModuleBytes> ModuleBytes::map(const std::filesystem::path &path)
 	return result;
 }
 
+std::vector<ExportIndex::Entry>::const_iterator ExportIndex::find(std::string_view name) const
+{
+	const auto found = std::lower_bound(entries.begin(), entries.end(), name, [](const Entry &entry, std::string_view wanted) { return entry.first < wanted; });
+	return found != entries.end() && found->first == name ? found : entries.end();
+}
+
+uint32_t ExportIndex::at(std::string_view name) const
+{
+	const auto found = find(name);
+	if (found == entries.end())
+		throw std::out_of_range("a module does not export " + std::string(name));
+	return found->second;
+}
+
 PEModule::PEModule(std::string name, ModuleBytes bytes, uint64_t base, bool relocated)
 	: name(std::move(name)), bytes(std::move(bytes)), image(std::span<const uint8_t>(this->bytes)), loaded(image, base, relocated),
-	imports(image.il_only() ? std::vector<PEImport>{} : image.imports()), exports(image.exports())
+	imports(image.il_only() ? std::vector<PEImport>{} : image.imports())
 {
-	size_t text_size = 0;
-	for (const auto &symbol : exports)
-		for (const auto &export_name : symbol.names)
-			text_size += export_name.size();
-	// The text is whole before the index views it: it must not move once viewed.
-	export_text.reserve(text_size);
-	for (const auto &symbol : exports)
-		for (const auto &export_name : symbol.names)
-			export_text += export_name;
-	export_names.reserve(exports.size());
-	const std::string_view text(export_text);
-	size_t at = 0;
-	for (size_t index = 0; index < exports.size(); ++index)
-		for (const auto &export_name : exports[index].names) {
-			export_names.emplace(text.substr(at, export_name.size()), index);
-			at += export_name.size();
-		}
+	exports = image.exports(&export_names.entries);
 	indexed_exports = exports.size();
+	// The C runtime is one file for both of its libraries: what msvcrt.dll answers unlike the Universal CRT is exported with this in front.
+	constexpr std::string_view own = "raven_msvcrt_";
+	if (this->name == "msvcrt.dll")
+		for (const auto &[export_name, index] : export_names.entries)
+			if (export_name.starts_with(own))
+				if (const auto common = export_names.find(export_name.substr(own.size())); common != export_names.end())
+					export_names.entries[size_t(common - export_names.entries.begin())].second = index;
 }
 
 // A file that is not a valid image is named in the error, so the one at fault can be found among a program's libraries.
@@ -93,6 +103,104 @@ static PEImage named_image(const std::string &name, std::span<const uint8_t> byt
 	} catch (const std::runtime_error &error) {
 		throw std::runtime_error(name + ": " + error.what());
 	}
+}
+
+namespace {
+
+// The modules made ahead (prepare_modules).
+struct Preparation {
+	enum class State { waiting, making, made, taken };
+	struct Item {
+		std::string name;
+		std::filesystem::path path;
+		State state = State::waiting;
+		std::unique_ptr<PEModule> module;
+	};
+	std::vector<Item> items;
+	std::mutex mutex;
+	std::condition_variable changed;
+	const pid_t owner = ::getpid();
+	std::thread maker;
+
+	void make()
+	{
+		for (auto &item : items) {
+			{
+				std::lock_guard lock(mutex);
+				if (item.state != State::waiting)
+					continue;
+				item.state = State::making;
+			}
+			std::unique_ptr<PEModule> module;
+			try {
+				if (auto bytes = ModuleBytes::map(item.path)) {
+					const uint64_t base = PEImage(*bytes).image_base;
+					module = std::make_unique<PEModule>(item.name, std::move(*bytes), base);
+				}
+			} catch (const std::exception &) {
+			}
+			std::lock_guard lock(mutex);
+			item.module = std::move(module);
+			item.state = State::made;
+			changed.notify_all();
+		}
+	}
+};
+
+// Never freed by a process that ends before it binds its imports: the thread is left to the system.
+Preparation *preparation = nullptr;
+
+std::unique_ptr<PEModule> take_prepared(const std::string &name, const std::filesystem::path &path)
+{
+	// A process forked since has no such thread.
+	if (!preparation || path.empty() || preparation->owner != ::getpid())
+		return nullptr;
+	std::unique_lock lock(preparation->mutex);
+	const auto item = std::find_if(preparation->items.begin(), preparation->items.end(), [&](const auto &each) { return each.name == name && each.path == path; });
+	if (item == preparation->items.end())
+		return nullptr;
+	preparation->changed.wait(lock, [&] { return item->state != Preparation::State::making; });
+	item->state = Preparation::State::taken;
+	return std::move(item->module);
+}
+
+// Ends the thread, before a warm host forks, and gives back what no set took.
+void end_preparation()
+{
+	if (!preparation || preparation->owner != ::getpid())
+		return;
+	{
+		std::lock_guard lock(preparation->mutex);
+		for (auto &item : preparation->items)
+			if (item.state == Preparation::State::waiting)
+				item.state = Preparation::State::taken;
+	}
+	preparation->maker.join();
+	delete std::exchange(preparation, nullptr);
+}
+
+}
+
+void prepare_modules(std::vector<std::pair<std::string, std::filesystem::path>> files)
+{
+	if (preparation)
+		return;
+	auto made = std::make_unique<Preparation>();
+	for (auto &[name, path] : files) {
+		auto &item = made->items.emplace_back();
+		item.name = module_name(std::move(name));
+		item.path = std::move(path);
+	}
+	// The runtime's signals are for the threads that expect them.
+	sigset_t all, before;
+	::sigfillset(&all);
+	::pthread_sigmask(SIG_SETMASK, &all, &before);
+	try {
+		made->maker = std::thread([working = made.get()] { working->make(); });
+		preparation = made.release();
+	} catch (const std::system_error &) {
+	}
+	::pthread_sigmask(SIG_SETMASK, &before, nullptr);
 }
 
 PEModule &ModuleSet::add(std::string name, ModuleBytes bytes, std::function<bool(uint64_t, uint64_t)> available)
@@ -176,12 +284,24 @@ PEModule &ModuleSet::add(std::string name, ModuleBytes bytes, uint64_t base)
 		throw std::runtime_error("duplicate PE module: " + name);
 	named_image(name, bytes);
 	// A module that cannot be placed is named in the error, like one that is not a valid image.
-	std::unique_ptr<PEModule> module;
+	auto module = adding_data ? nullptr : take_prepared(name, bytes.origin());
 	try {
-		module = std::make_unique<PEModule>(name, std::move(bytes), base, !adding_data);
+		if (module)
+			module->loaded.move(module->image, base);
+		else
+			module = std::make_unique<PEModule>(name, std::move(bytes), base, !adding_data);
 	} catch (const std::runtime_error &error) {
 		throw std::runtime_error(name + ": " + error.what());
 	}
+	return add(std::move(module));
+}
+
+PEModule &ModuleSet::add(std::unique_ptr<PEModule> module)
+{
+	const std::string name = module->name;
+	const uint64_t base = module->loaded.base();
+	if (name != module_name(name) || modules.contains(name))
+		throw std::runtime_error("duplicate PE module: " + name);
 	for (const auto &[key, previous] : modules) {
 		if (base < previous->loaded.base() + previous->loaded.data().size() &&
 			previous->loaded.base() < base + module->loaded.data().size())
@@ -224,6 +344,14 @@ void ModuleSet::add_alias(std::string name, std::string target)
 
 const std::map<std::string, std::unique_ptr<PEModule>> &ModuleSet::all() const { return modules; }
 
+const PEModule &ModuleSet::resource_image(const PEModule &module) const
+{
+	if (!module.runtime_api || module.image.directories[2].address || !module.name.ends_with("shell32.dll"))
+		return module;
+	const auto component = modules.find("raven-shell.dll");
+	return component == modules.end() ? module : *component->second;
+}
+
 void ModuleSet::remove(const PEModule &module)
 {
 	const auto found = modules.find(module.name);
@@ -231,6 +359,7 @@ void ModuleSet::remove(const PEModule &module)
 		throw std::runtime_error("PE removal requires an owned module");
 	data_names.erase(found->first);
 	movable_names.erase(found->first);
+	known_dependencies.clear();
 	modules.erase(found);
 }
 
@@ -252,6 +381,24 @@ std::vector<const PEModule *> ModuleSet::resolution_path(const PEImport &symbol)
 			throw;
 	}
 	return path;
+}
+
+const ModuleSet::Dependencies &ModuleSet::dependencies(const PEModule &module) const
+{
+	const auto known = known_dependencies.find(&module);
+	if (known != known_dependencies.end() && known->second.imports == module.imports.size())
+		return known->second.edges;
+	KnownDependencies found{module.imports.size(), {}};
+	std::set<Dependencies::value_type> seen;
+	for (const auto &symbol : module.imports) {
+		const PEModule *from = &module;
+		for (const auto *to : resolution_path(symbol)) {
+			if (seen.emplace(from, to).second)
+				found.edges.emplace_back(from, to);
+			from = to;
+		}
+	}
+	return (known_dependencies[&module] = std::move(found)).edges;
 }
 
 uint64_t ModuleSet::resolve(std::string module, std::string name, uint32_t ordinal, bool by_ordinal,
@@ -309,6 +456,15 @@ uint64_t ModuleSet::resolve(std::string module, std::string name, uint32_t ordin
 		forwarded_ordinal, forwarded_by_ordinal, chain, path);
 }
 
+bool ModuleSet::lacks(const std::string &module) const
+{
+	const auto name = module_name(module);
+	if (modules.contains(name))
+		return false;
+	const auto alias = aliases.find(name);
+	return alias == aliases.end() || !modules.contains(alias->second);
+}
+
 void ModuleSet::require(const PEImport &symbol) const
 {
 	try {
@@ -321,6 +477,8 @@ void ModuleSet::require(const PEImport &symbol) const
 
 size_t ModuleSet::bind_imports(const std::function<bool(const PEModule &)> &which)
 {
+	if (!which)
+		end_preparation();
 	struct Binding { PEModule *module; uint32_t address; size_t width; uint64_t value; };
 	std::vector<Binding> bindings;
 	// Every import that cannot be resolved is reported at once, the first one leading, so that a graph is fixed in one pass.

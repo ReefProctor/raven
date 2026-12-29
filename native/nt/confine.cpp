@@ -9,7 +9,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
+#include <fstream>
 #include <linux/landlock.h>
 #include <mutex>
 #include <poll.h>
@@ -28,9 +30,13 @@ namespace raven {
 namespace {
 
 int broker_socket = -1;
+// Where a runtime hands its end to the process that keeps the brokers (see keep_brokers).
+int keeper_socket = -1;
 // The channel to the broker of the outermost confined runtime, handed by the runtime that started this one (see host_broker_channel).
 int outer_socket = -1;
 bool is_confined = false;
+// The prefix the broker serves.
+std::filesystem::path broker_prefix;
 
 std::mutex &broker_lock()
 {
@@ -56,7 +62,8 @@ constexpr uint64_t read_rights = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_
 constexpr uint64_t run_rights = read_rights | LANDLOCK_ACCESS_FS_EXECUTE;
 
 enum : char { request_open = 'o', request_spawn = 's', request_address = 'a', request_host = 'h', request_change = 'c', request_link = 'l',
-	request_host_for = 'f', request_notice = 'n', request_mail = 'm', request_mail_for = 'w' };
+	request_host_for = 'f', request_notice = 'n', request_mail = 'm', request_mail_for = 'w',
+	request_bridge = 'b', request_bridge_probe = 'p' };
 
 bool send_message(int socket, const std::string &bytes, const std::vector<int> &descriptors)
 {
@@ -219,6 +226,26 @@ void change_for(int socket, const std::string &bytes)
 	send_message(socket, answer(result, result ? errno : 0), {});
 }
 
+// Starts a program outside the confinement, with no signal blocked or ignored: 0, or the error.
+int spawn_outside(pid_t &child, const posix_spawn_file_actions_t &actions, std::vector<std::string> arguments, int flags = 0)
+{
+	posix_spawnattr_t attributes;
+	posix_spawnattr_init(&attributes);
+	sigset_t none, all;
+	sigemptyset(&none);
+	sigfillset(&all);
+	posix_spawnattr_setsigmask(&attributes, &none);
+	posix_spawnattr_setsigdefault(&attributes, &all);
+	posix_spawnattr_setflags(&attributes, short(POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | flags));
+	std::vector<char *> argv;
+	for (auto &argument : arguments)
+		argv.push_back(argument.data());
+	argv.push_back(nullptr);
+	const int status = ::posix_spawn(&child, argv[0], &actions, &attributes, argv.data(), environ);
+	posix_spawnattr_destroy(&attributes);
+	return status;
+}
+
 void spawn_for(int socket, const std::string &bytes, std::vector<int> &descriptors)
 {
 	// The arguments, each ended by a zero, then a zero; then the number each descriptor takes in the child.
@@ -256,21 +283,8 @@ void spawn_for(int socket, const std::string &bytes, std::vector<int> &descripto
 			posix_spawn_file_actions_adddup2(&actions, copy, targets[index]);
 		}
 	}
-	posix_spawnattr_t attributes;
-	posix_spawnattr_init(&attributes);
-	sigset_t none, all;
-	sigemptyset(&none);
-	sigfillset(&all);
-	posix_spawnattr_setsigmask(&attributes, &none);
-	posix_spawnattr_setsigdefault(&attributes, &all);
-	posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
-	std::vector<char *> argv;
-	for (auto &argument : arguments)
-		argv.push_back(argument.data());
-	argv.push_back(nullptr);
 	pid_t child = 0;
-	const int status = ::posix_spawn(&child, argv[0], &actions, &attributes, argv.data(), environ);
-	posix_spawnattr_destroy(&attributes);
+	const int status = spawn_outside(child, actions, arguments);
 	posix_spawn_file_actions_destroy(&actions);
 	for (const int descriptor : moved)
 		::close(descriptor);
@@ -282,6 +296,88 @@ void spawn_for(int socket, const std::string &bytes, std::vector<int> &descripto
 	send_message(socket, answer(child, 0), process >= 0 ? std::vector<int>{process} : std::vector<int>{});
 	if (process >= 0)
 		::close(process);
+}
+
+// Whether root alone can change what an absolute path leads to. Each folder is checked before the names in it, so no other user can swap a
+// name that was checked.
+bool only_root_writes(const std::filesystem::path &path)
+{
+	std::filesystem::path part = "/";
+	for (const auto &name : path.relative_path()) {
+		part /= name;
+		struct stat status{};
+		if (::lstat(part.c_str(), &status) || S_ISLNK(status.st_mode) || status.st_uid != 0 || status.st_mode & (S_IWGRP | S_IWOTH))
+			return false;
+	}
+	return path.is_absolute();
+}
+
+// The helper that a bridge's manifest names in its line "helper = /path". Empty, and noted in sandbox.log, when root alone does not control
+// both files.
+std::string bridge_helper(const std::string &name)
+{
+	const auto manifest = "/usr/share/raven/bridges/" + name + ".conf";
+	std::string helper;
+	if (only_root_writes(manifest)) {
+		constexpr std::string_view key = "helper = ";
+		std::ifstream input(manifest);
+		for (std::string line; std::getline(input, line);)
+			if (line.starts_with(key))
+				helper = line.substr(key.size());
+		if (only_root_writes(helper) && !::access(helper.c_str(), X_OK))
+			return helper;
+	}
+	sandbox().refuse(helper.empty() ? manifest : helper, "bridge");
+	return {};
+}
+
+// Starts a bridge's helper with the prefix as its argument, the connection as descriptor 3 and `errors` as its error output. The other end
+// of the connection, or -1.
+int start_bridge_helper(const std::string &helper, int errors)
+{
+	int pair[2];
+	if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair))
+		return -1;
+	::fcntl(pair[0], F_SETFL, O_NONBLOCK);
+	// The helper's end moves above the numbers that the actions fill.
+	const int end = ::fcntl(pair[1], F_DUPFD_CLOEXEC, 10);
+	::close(pair[1]);
+	posix_spawn_file_actions_t actions;
+	posix_spawn_file_actions_init(&actions);
+	if (errors >= 0)
+		posix_spawn_file_actions_adddup2(&actions, errors, 2);
+	posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDWR, 0);
+	posix_spawn_file_actions_adddup2(&actions, 0, 1);
+	posix_spawn_file_actions_adddup2(&actions, end, 3);
+	posix_spawn_file_actions_addclosefrom_np(&actions, 4);
+	// The broker's own folder can be one that the program writes to, and an empty entry of LD_LIBRARY_PATH means the current folder.
+	posix_spawn_file_actions_addchdir_np(&actions, "/");
+	pid_t child = 0;
+	// In a session of its own, a Ctrl+C that the program handles does not end the helper.
+	const bool started = end >= 0 && !spawn_outside(child, actions, {helper, broker_prefix.string()}, POSIX_SPAWN_SETSID);
+	posix_spawn_file_actions_destroy(&actions);
+	::close(end);
+	if (started)
+		return pair[0];
+	::close(pair[0]);
+	sandbox().refuse(helper, "bridge");
+	return -1;
+}
+
+// Answers whether a bridge has a helper, and for an open also starts it.
+void bridge_for(int socket, const std::string &bytes, const std::vector<int> &descriptors)
+{
+	const auto name = sandbox().bridge(from_utf8(bytes.substr(1)));
+	const auto helper = name.empty() ? std::string() : bridge_helper(name);
+	bool found = !helper.empty();
+	int connection = -1;
+	if (found && bytes[0] == request_bridge) {
+		connection = start_bridge_helper(helper, descriptors.empty() ? -1 : descriptors.front());
+		found = connection >= 0;
+	}
+	send_message(socket, answer(found ? 0 : -1, found ? 0 : ENOENT), connection < 0 ? std::vector<int>{} : std::vector<int>{connection});
+	if (connection >= 0)
+		::close(connection);
 }
 
 [[noreturn]] void serve(int socket, bool linked);
@@ -314,7 +410,7 @@ void link_for(int socket)
 	for (;;) {
 		pollfd entry{socket, POLLIN, 0};
 		const int ready = ::poll(&entry, 1, 1000);
-		// The trusted programs it started are its children: none is left a zombie.
+		// The trusted programs and the bridge helpers it started are its children: none is left a zombie.
 		while (::waitpid(-1, nullptr, WNOHANG) > 0) {}
 		if (ready <= 0)
 			continue;
@@ -347,7 +443,9 @@ void link_for(int socket)
 				parts.erase(parts.begin(), parts.begin() + 2);
 				send_message(socket, answer(sandbox().compose_on_host(address, parts, from_utf8(caller), true) ? 1 : 0, 0), {});
 			}
-		} else if (linked && (bytes.empty() || (bytes[0] != request_address && bytes[0] != request_notice)))
+		} else if (bytes.size() >= 2 && (bytes[0] == request_bridge || bytes[0] == request_bridge_probe))
+			bridge_for(socket, bytes, descriptors);
+		else if (linked && (bytes.empty() || (bytes[0] != request_address && bytes[0] != request_notice)))
 			send_message(socket, answer(-1, EACCES), {});
 		else if (bytes.size() >= 9 && bytes[0] == request_open)
 			open_for(socket, bytes);
@@ -424,6 +522,92 @@ bool replaceable(const std::filesystem::path &path, const std::vector<std::files
 	return false;
 }
 
+// Leaves a forked process none of its parent's files but one. Each number stays taken, by /dev/null: the runtime remembers some of them, as
+// the watch of the prefix's folders that a fork closes and makes again, and one closed here could come back as a channel it then closes.
+void let_go(int kept)
+{
+	const int null = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+	DIR *const folder = null >= 0 ? ::opendir("/proc/self/fd") : nullptr;
+	if (!folder)
+		::_exit(0);
+	std::vector<int> open;
+	while (const dirent *entry = ::readdir(folder))
+		if (const int number = std::atoi(entry->d_name); entry->d_name[0] != '.' && number != ::dirfd(folder) && number != null && number != kept)
+			open.push_back(number);
+	::closedir(folder);
+	for (const int number : open)
+		::dup3(null, number, number > 2 ? O_CLOEXEC : 0);
+	::close(null);
+}
+
+// Waits for what the runtimes forked from the host ask, and forks each one's broker with its first request still unread. It ends with
+// the last of them, once the host is gone.
+[[noreturn]] void keep(int channel)
+{
+	std::vector<int> runtimes;
+	for (;;) {
+		std::vector<pollfd> waiting;
+		if (channel >= 0)
+			waiting.push_back({channel, POLLIN, 0});
+		for (const int runtime : runtimes)
+			waiting.push_back({runtime, POLLIN, 0});
+		if (waiting.empty())
+			::_exit(0);
+		const int ready = ::poll(waiting.data(), waiting.size(), 1000);
+		while (::waitpid(-1, nullptr, WNOHANG) > 0) {}
+		if (ready <= 0)
+			continue;
+		for (const auto &entry : waiting) {
+			if (!entry.revents)
+				continue;
+			if (entry.fd == channel) {
+				std::string bytes;
+				std::vector<int> handed;
+				if (receive_message(channel, bytes, handed))
+					runtimes.insert(runtimes.end(), handed.begin(), handed.end());
+				else {
+					::close(channel);
+					channel = -1;
+				}
+				continue;
+			}
+			// A runtime that ended leaves nothing to read.
+			char first;
+			if (::recv(entry.fd, &first, 1, MSG_PEEK | MSG_DONTWAIT) > 0) {
+				const pid_t broker = ::fork();
+				if (broker < 0)
+					continue;
+				if (broker == 0) {
+					let_go(entry.fd);
+					serve(entry.fd, false);
+				}
+			}
+			std::erase(runtimes, entry.fd);
+			::close(entry.fd);
+		}
+	}
+}
+
+}
+
+void keep_brokers(const std::filesystem::path &prefix)
+{
+	int pair[2];
+	if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair))
+		return;
+	const pid_t keeper = ::fork();
+	if (keeper == 0) {
+		// It holds nothing of the start the host was made for.
+		const int channel = ::fcntl(pair[1], F_DUPFD_CLOEXEC, 3);
+		let_go(channel);
+		broker_prefix = prefix;
+		keep(channel);
+	}
+	::close(pair[1]);
+	if (keeper < 0)
+		::close(pair[0]);
+	else
+		keeper_socket = pair[0];
 }
 
 bool trusted_image(const std::filesystem::path &image)
@@ -538,13 +722,17 @@ bool confine(const std::filesystem::path &prefix, bool abstract_sockets)
 		allow(ruleset, grant.host, grant.write ? all : read_rights, all);
 
 	// The broker starts before the confinement and stays outside it.
+	broker_prefix = prefix;
 	int pair[2];
 	if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) {
 		::close(ruleset);
 		return false;
 	}
-	const pid_t broker = ::fork();
-	if (broker == 0) {
+	const bool kept = keeper_socket >= 0 && send_message(keeper_socket, "r", {pair[1]});
+	if (keeper_socket >= 0)
+		::close(std::exchange(keeper_socket, -1));
+	const pid_t broker = kept ? 0 : ::fork();
+	if (!kept && broker == 0) {
 		::close(pair[0]);
 		::close(ruleset);
 		::prctl(PR_SET_PDEATHSIG, SIGKILL);
@@ -787,6 +975,19 @@ bool forwarded_address(std::string_view address)
 bool forwarded_notice(std::string_view application, std::string_view title, std::string_view text)
 {
 	return granted_outside(notice_request(application, title, text));
+}
+
+int brokered_bridge(std::string_view name, bool open)
+{
+	if (!host_brokered() && !confined()) {
+		errno = EACCES;
+		return -1;
+	}
+	const auto request = std::string(1, open ? request_bridge : request_bridge_probe) + std::string(name);
+	const auto errors = ::fcntl(2, F_GETFD) < 0 ? std::vector<int>{} : std::vector<int>{2};
+	std::vector<int> returned;
+	const auto result = host_brokered() ? ask_on(outer_socket, outer_lock(), request, errors, returned) : ask(request, errors, returned);
+	return result < 0 || !open ? int(result) : returned.empty() ? -1 : returned.front();
 }
 
 }

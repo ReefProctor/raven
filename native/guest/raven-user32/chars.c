@@ -12,10 +12,16 @@ static BOOL is_single(const void *pointer)
 	return !((ULONG_PTR)pointer >> 16);
 }
 
+/* ASCII characters change here: the runtime maps them alike for every language. */
 static DWORD change_case(LPWSTR text, DWORD length, DWORD map)
 {
-	if (length)
-		LCMapStringW(LOCALE_USER_DEFAULT, map | LCMAP_LINGUISTIC_CASING, text, (int)length, text, (int)length);
+	const WCHAR first = map == LCMAP_UPPERCASE ? 'a' : 'A';
+	DWORD plain = 0;
+	for (; plain < length && text[plain] < 0x80; ++plain)
+		if ((WCHAR)(text[plain] - first) < 26)
+			text[plain] ^= 0x20;
+	if (plain < length)
+		LCMapStringW(LOCALE_USER_DEFAULT, map | LCMAP_LINGUISTIC_CASING, text + plain, (int)(length - plain), text + plain, (int)(length - plain));
 	return length;
 }
 
@@ -119,14 +125,14 @@ LPSTR WINAPI CharNextExA(WORD code_page, LPCSTR text, DWORD flags)
 
 LPSTR WINAPI CharPrevExA(WORD code_page, LPCSTR start, LPCSTR text, DWORD flags)
 {
-	/* Lead and trail bytes can only be told apart walking from the start. */
-	while (*start && start < text) {
-		LPCSTR next = CharNextExA(code_page, start, 0);
-		if (next >= text)
-			break;
-		start = next;
-	}
-	return (LPSTR)start;
+	if (!text || text <= start)
+		return (LPSTR)text;
+	/* A byte after an odd number of lead bytes ends a pair; what lies before the start's own text is never read. */
+	LPCSTR const last = text - 1;
+	LPCSTR run = last;
+	while (run > start && IsDBCSLeadByteEx(code_page, (BYTE)run[-1]))
+		--run;
+	return (LPSTR)((last - run) & 1 ? last - 1 : last);
 }
 
 LPSTR WINAPI CharNextA(LPCSTR text)

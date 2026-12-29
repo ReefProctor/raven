@@ -10,6 +10,9 @@
 #define WINAPI __attribute__((ms_abi))
 
 extern const char *const command_names[];
+// The extensions of the header the tables come from: a newer one can have commands the library has no entry for.
+extern const char *const known_extensions[];
+extern const size_t known_extension_count;
 extern void *driver[];
 extern unsigned char exported[];
 extern void *const entries[];
@@ -48,4 +51,17 @@ int device_answers(VkDevice device, const char *name);
 PFN_vkVoidFunction own_entry(const char *name);
 extern const char *const win32_names[];
 extern void *const win32_entries[];
-#define RAVEN_VK_WIN32_COMMANDS 2
+#define RAVEN_VK_WIN32_COMMANDS 5
+
+// The commands on the handles Windows shares memory and semaphores by (vulkan_inprocess_sharing.c).
+WINAPI VkResult win32_memory_handle(VkDevice device, const void *info, uint64_t *handle);
+WINAPI VkResult win32_semaphore_handle(VkDevice device, const void *info, uint64_t *handle);
+WINAPI VkResult win32_import_semaphore(VkDevice device, const void *info);
+// Changes the Windows handle types a structure chain names to the driver's for a call, and back after it: `changed` has room for
+// RAVEN_HANDLE_CHANGES and keeps what goes back.
+struct handle_change {
+	uint32_t *types, asked;
+};
+#define RAVEN_HANDLE_CHANGES 4
+size_t host_handle_types(const void *chain, struct handle_change *changed);
+void windows_handle_types(const struct handle_change *changed, size_t count);

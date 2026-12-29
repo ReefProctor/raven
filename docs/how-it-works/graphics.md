@@ -17,6 +17,10 @@ Direct3D runs inside the program, as Windows libraries:
 
 Both are open-source projects. Raven uses their official release builds at the versions pinned in `native/graphics/backends.json`, each checked against its SHA-256, and ships their sources and license notices with them. Raven's own `d3d11.dll` and `dxgi.dll` serve the creation functions and pass every other call to the library chosen, so the program gets the Direct3D it asked for. `RAVEN_D3D_DIRECTORY` points to other builds, for testing a newer DXVK or vkd3d-proton.
 
+DXVK's `d3d9.dll` and `d3d11.dll` are the exception: `scripts/provision-graphics.py` builds them from the source of the same version with the patches in `native/graphics/patches/dxvk`. DXVK draws each finished frame into the window with a shader. On a computer without a graphics card that Vulkan can use, the processor does that drawing, and it can cost as much as the scene itself. There the patched libraries copy the frame when the result would be the same. With a graphics card they work as DXVK's own do.
+
+Where the processor draws, a 64-bit program on Wayland that does not wait for the display has its frames shown straight from the memory the processor drew them in, and the next frame starts while the last one is still being drawn.
+
 ## The Vulkan bridge
 
 DXVK and vkd3d-proton, and Windows programs that use Vulkan directly, call `vulkan-1.dll`. Raven's `vulkan-1.dll` carries each call to the runtime, which makes it on the host's Vulkan driver.
@@ -40,7 +44,11 @@ A window another process owns, as when a browser's GPU process draws the browser
 
 ## OpenGL
 
-64-bit programs get OpenGL through a bridge to the host's OpenGL driver over EGL: calls whose arguments are values pass as they are, calls that read or write memory copy exactly what they use. A Windows build of Mesa can be used instead with `RAVEN_OPENGL_DIRECTORY`.
+Programs, 64-bit and 32-bit, get OpenGL through a bridge to the host's OpenGL driver over EGL: calls whose arguments are values pass as they are, calls that read or write memory copy exactly what they use. They can ask for any version and profile your driver has (`WGL_ARB_create_context`), and for windows with several samples or sRGB colours (`WGL_ARB_pixel_format`).
+
+The calls up to OpenGL 3.3 are written by hand; those of OpenGL 4 and of the extensions come from a table made from the OpenGL registry (`scripts/generate-opengl-calls.py`). A program is told only of extensions whose every call the bridge has. A buffer that stays mapped while the card uses it is the driver's own memory, mapped into the program too, where the driver's file allows it, and otherwise a copy kept up to date around each draw.
+
+`glu32` is the bridge too: its quadrics, tessellator and NURBS surfaces are the host's GLU, and the program's callbacks are called while it works. A Windows build of Mesa can be used instead of the bridge with `RAVEN_OPENGL_DIRECTORY`.
 
 ## Direct2D and DirectWrite
 

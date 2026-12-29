@@ -8,16 +8,26 @@
 #include <sys/eventfd.h>
 #include <wayland-client.h>
 #endif
+#include "nt/gpu_share.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cinttypes>
 #include <climits>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
+#include <deque>
+#include <fcntl.h>
+#include <fstream>
 #include <linux/futex.h>
+#include <poll.h>
+#include <string>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <vector>
@@ -50,6 +60,8 @@ struct VulkanPresenter::Shown {
 	std::vector<VkSemaphore> drawn;
 	VkExtent2D target_extent{};
 	VkFilter filter = VK_FILTER_NEAREST;
+	// Whether the host's images are of the guest's format and size, which a copy fills: a blit draws them, dear on a software device.
+	bool same = false;
 	// A window another process owns: the buffer each image is read back into, and the pixels that process shows.
 	bool foreign = false;
 	VkBuffer readback = VK_NULL_HANDLE;
@@ -64,7 +76,37 @@ struct VulkanPresenter::Shown {
 #ifdef RAVEN_VULKAN_WAYLAND_DMABUF
 	std::unique_ptr<WaylandDmabuf::Swapchain> dmabuf;
 #endif
+	// Images that lie in memory the window's screen can read: where, what shows them, and the images it was given that it may still
+	// read, oldest first, each with the number of its present.
+	std::vector<SharedFrame> frames;
+	std::unique_ptr<SharedFrames> direct;
+	std::deque<std::pair<uint32_t, uint32_t>> given;
+
+	~Shown() { drop_frames(); }
+	void drop_frames()
+	{
+		for (const auto &frame : frames)
+			::close(frame.file);
+		frames.clear();
+	}
 };
+
+// Where in a file the memory at an address of this process lies, or nothing when it is no mapping of that file.
+static std::optional<uint64_t> place_in_file(const void *memory, int file)
+{
+	struct stat status{};
+	if (::fstat(file, &status))
+		return std::nullopt;
+	const uint64_t address = reinterpret_cast<uintptr_t>(memory);
+	std::ifstream maps("/proc/self/maps");
+	for (std::string line; std::getline(maps, line);) {
+		uint64_t first = 0, last = 0, offset = 0, inode = 0;
+		if (std::sscanf(line.c_str(), "%" SCNx64 "-%" SCNx64 " %*s %" SCNx64 " %*s %" SCNu64, &first, &last, &offset, &inode) == 4 &&
+			first <= address && address < last)
+			return inode == status.st_ino ? std::optional(address - first + offset) : std::nullopt;
+	}
+	return std::nullopt;
+}
 
 std::span<const std::string_view> VulkanPresenter::doors()
 {
@@ -124,6 +166,58 @@ VulkanPresenter::~VulkanPresenter()
 }
 
 // A descriptor the guest has open, as one of the runtime's own; -1 when it cannot be had.
+void VulkanPresenter::know_guest(int id)
+{
+	if (guest < 0)
+		guest = int(::syscall(SYS_pidfd_open, id, 0));
+}
+
+// The memory's resource, new or already kept, as a handle of the asked type.
+bool VulkanPresenter::share(raven_vulkan_share &record)
+{
+	if (!handle_table)
+		return false;
+	std::shared_ptr<GpuShare> resource;
+	if (const auto found = shares.find(record.number); found != shares.end())
+		resource = found->second;
+	else {
+		know_guest(record.process);
+		const int descriptor = take_descriptor(record.fd);
+		if (descriptor < 0)
+			return false;
+		resource = std::make_shared<GpuShare>(descriptor);
+	}
+	const uint32_t number = resource->global();
+	record.handle = number;
+	if (record.type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT) {
+		const auto made = handle_table->add_object(resource);
+		if (made.status)
+			return false;
+		record.handle = made.value;
+	}
+	if (record.number != number)
+		shares.emplace(number, std::move(resource));
+	record.number = number;
+	return true;
+}
+
+// The resource of a handle, kept for the memory the guest opens it as, with a descriptor of it in the guest.
+bool VulkanPresenter::open(raven_vulkan_share &record)
+{
+	const auto resource = record.type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT ? global_gpu_share(uint32_t(record.handle)) :
+		handle_table ? handle_table->object_as<GpuShare>(record.handle) : nullptr;
+	const int descriptor = resource ? resource->duplicate() : -1;
+	if (descriptor < 0)
+		return false;
+	record.fd = process.hand_descriptor(descriptor);
+	::close(descriptor);
+	if (record.fd < 0)
+		return false;
+	record.number = resource->global();
+	shares.emplace(record.number, resource);
+	return true;
+}
+
 int VulkanPresenter::take_descriptor(int number)
 {
 	return guest < 0 || number < 0 ? -1 : int(::syscall(SYS_pidfd_getfd, guest, number, 0));
@@ -205,8 +299,7 @@ uint64_t VulkanPresenter::create(const raven_vulkan_swapchain &record)
 				record.width, record.height, record.format, why);
 		return uint64_t(0);
 	};
-	if (guest < 0)
-		guest = int(::syscall(SYS_pidfd_open, record.process, 0));
+	know_guest(record.process);
 	if (!device && !instance && !open_device(record))
 		return refused("no runtime device on its GPU");
 	if (!device || std::memcmp(device_uuid, record.device_uuid, VK_UUID_SIZE) || std::memcmp(driver_uuid, record.driver_uuid, VK_UUID_SIZE))
@@ -224,8 +317,8 @@ uint64_t VulkanPresenter::create(const raven_vulkan_swapchain &record)
 		const VkExternalMemoryImageCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr,
 			VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
 		const VkImageCreateInfo image_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &external, 0, VK_IMAGE_TYPE_2D, item->format,
-			{record.width, record.height, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, record.usage, VK_SHARING_MODE_EXCLUSIVE, 0,
-			nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+			{record.width, record.height, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+			record.linear ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL, record.usage, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
 		VkImage image = VK_NULL_HANDLE;
 		const int descriptor = take_descriptor(record.fds[index]);
 		if (descriptor < 0 || vkCreateImage(device, &image_info, nullptr, &image) != VK_SUCCESS) {
@@ -241,6 +334,10 @@ uint64_t VulkanPresenter::create(const raven_vulkan_swapchain &record)
 		const VkImportMemoryFdInfoKHR import{VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, record.dedicated ? &dedicated : nullptr,
 			VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, descriptor};
 		const VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &import, record.sizes[index], record.memory_type};
+		// The import takes the descriptor over; the screen is given one of its own.
+		const int kept = record.linear && windows.frames ? ::fcntl(descriptor, F_DUPFD_CLOEXEC, 0) : -1;
+		if (kept >= 0)
+			item->frames.push_back({kept, 0, 0});
 		VkDeviceMemory memory = VK_NULL_HANDLE;
 		// A successful import owns the descriptor.
 		if (!(needs.memoryTypeBits & (1u << record.memory_type)) || vkAllocateMemory(device, &allocate, nullptr, &memory) != VK_SUCCESS) {
@@ -251,6 +348,8 @@ uint64_t VulkanPresenter::create(const raven_vulkan_swapchain &record)
 		item->memory.push_back(memory);
 		made = vkBindImageMemory(device, image, memory, 0) == VK_SUCCESS;
 	}
+	if (made)
+		place_frames(*item);
 	const VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
 		family};
 	const VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
@@ -271,6 +370,92 @@ uint64_t VulkanPresenter::create(const raven_vulkan_swapchain &record)
 	return next++;
 }
 
+// Where the images' rows lie in the files of their memory; no frames are kept where one of them does not say.
+void VulkanPresenter::place_frames(Shown &item)
+{
+	bool placed = item.frames.size() == item.images.size();
+	for (size_t index = 0; index < item.frames.size() && placed; ++index) {
+		const VkImageSubresource whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+		VkSubresourceLayout layout;
+		vkGetImageSubresourceLayout(device, item.images[index], &whole, &layout);
+		void *mapped = nullptr;
+		if (vkMapMemory(device, item.memory[index], 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
+			mapped = nullptr;
+		const auto start = mapped ? place_in_file(mapped, item.frames[index].file) : std::nullopt;
+		if (mapped)
+			vkUnmapMemory(device, item.memory[index]);
+		placed = start && layout.rowPitch <= INT32_MAX;
+		if (placed)
+			item.frames[index] = {item.frames[index].file, *start + layout.offset, uint32_t(layout.rowPitch)};
+	}
+	if (!placed)
+		item.drop_frames();
+}
+
+// The window's host surface, for images other than dma-bufs; none while a swap chain of dma-bufs has it.
+std::optional<HostSurface> VulkanPresenter::ordinary_surface(const Shown &item)
+{
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+	const bool dmabuf_attached = std::any_of(shown.begin(), shown.end(), [&](const auto &entry) {
+		return entry.second.get() != &item && entry.second->window == item.window &&
+			entry.second->dmabuf && entry.second->dmabuf->raw_surface;
+	});
+	if (dmabuf_attached)
+		return std::nullopt;
+#endif
+	const auto host = windows.create(item.window);
+#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
+	if (host && dmabuf && dmabuf->has_surface(host->surface))
+		return std::nullopt;
+#endif
+	return host;
+}
+
+// Shows an image from its memory once the guest's work is done; false where the window's screen does not take it so. Only for a swap
+// chain with a present queue, whose library waits until the screen has let go of an image.
+bool VulkanPresenter::show_in_place(Shown &item, uint32_t image, int descriptor)
+{
+	if (!item.direct) {
+		if (item.frames.empty() || !item.ring || item.surface || (windows.shown && !windows.shown(item.window)))
+			return false;
+		const auto host = ordinary_surface(item);
+		if (!host)
+			return false;
+		const bool red_first = item.format == VK_FORMAT_R8G8B8A8_UNORM || item.format == VK_FORMAT_R8G8B8A8_SRGB;
+		item.direct = windows.frames(*host, item.frames, item.extent.width, item.extent.height, red_first);
+		if (std::getenv("RAVEN_TRACE_PRESENT"))
+			std::fprintf(stderr, "present: window %llx %s\n", (unsigned long long)item.window,
+				item.direct ? "shows its images from their memory" : "takes no images from their memory");
+		item.drop_frames();
+		if (!item.direct)
+			return false;
+	}
+	pollfd done{descriptor, POLLIN, 0};
+	while (descriptor >= 0 && ::poll(&done, 1, -1) < 0 && errno == EINTR) {
+	}
+	if (descriptor >= 0)
+		::close(descriptor);
+	item.direct->show(image);
+	return true;
+}
+
+// The presents whose images the screen has let go of, the next one being `next`. The guest always finds a free image beside the one it
+// draws: the screen lets go of an image as it takes in the frame after it, and one it keeps longer is taken from it.
+uint32_t VulkanPresenter::let_go(Shown &item, uint32_t next)
+{
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+	for (std::chrono::milliseconds longest{0};; longest = std::chrono::milliseconds(5)) {
+		item.direct->listen(longest);
+		while (!item.given.empty() && !item.direct->held(item.given.front().second))
+			item.given.pop_front();
+		if (item.given.size() + 2 <= item.images.size())
+			break;
+		if (std::chrono::steady_clock::now() >= deadline)
+			item.given.pop_front();
+	}
+	return item.given.empty() ? next - 1 : item.given.front().first - 1;
+}
+
 // A swap chain over the window's host surface, once the window is on the screen and has one: the guest's format where the surface has
 // it, a present that waits for the screen, and as large as the surface is or, where it lets the swap chain say, as the guest's images.
 bool VulkanPresenter::open_target(Shown &item)
@@ -279,21 +464,9 @@ bool VulkanPresenter::open_target(Shown &item)
 		return true;
 	if (!windows.create || (windows.shown && !windows.shown(item.window)))
 		return false;
-#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
-	const bool dmabuf_attached = std::any_of(shown.begin(), shown.end(), [&](const auto &entry) {
-		return entry.second.get() != &item && entry.second->window == item.window &&
-			entry.second->dmabuf && entry.second->dmabuf->raw_surface;
-	});
-	if (dmabuf_attached)
-		return false;
-#endif
-	const auto host = windows.create(item.window);
+	const auto host = ordinary_surface(item);
 	if (!host)
 		return false;
-#ifdef RAVEN_VULKAN_WAYLAND_DMABUF
-	if (dmabuf && dmabuf->has_surface(host->surface))
-		return false;
-#endif
 	VkBool32 supported = VK_FALSE;
 	if (create_host_vulkan_surface(instance, *host, item.surface) != VK_SUCCESS ||
 		vkGetPhysicalDeviceSurfaceSupportKHR(physical, family, item.surface, &supported) != VK_SUCCESS || !supported) {
@@ -337,6 +510,7 @@ bool VulkanPresenter::open_target(Shown &item)
 	VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 	while (!(capabilities.supportedCompositeAlpha & alpha) && alpha < VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
 		alpha = VkCompositeAlphaFlagBitsKHR(alpha << 1);
+	item.same = format.format == item.format && item.target_extent.width == item.extent.width && item.target_extent.height == item.extent.height;
 	const VkSwapchainCreateInfoKHR info{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, nullptr, 0, item.surface, images, format.format,
 		format.colorSpace, item.target_extent, 1, VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr,
 		capabilities.currentTransform, alpha, mode, VK_TRUE, VK_NULL_HANDLE};
@@ -365,17 +539,21 @@ void VulkanPresenter::close_target(Shown &item)
 {
 	if (item.swapchain || item.surface)
 		vkQueueWaitIdle(queue);
+	const bool hosted = item.surface || item.direct;
+	item.direct.reset();
+	item.given.clear();
 	settle(item);
 	for (const auto drawn : item.drawn)
 		vkDestroySemaphore(device, drawn, nullptr);
 	item.drawn.clear();
 	if (item.swapchain)
 		vkDestroySwapchainKHR(device, item.swapchain, nullptr);
-	if (item.surface) {
+	if (item.surface)
 		vkDestroySurfaceKHR(instance, item.surface, nullptr);
+	if (hosted) {
 		const bool shared = std::any_of(shown.begin(), shown.end(), [&](const auto &entry) {
 			return entry.second.get() != &item && entry.second->window == item.window &&
-				(entry.second->surface
+				(entry.second->surface || entry.second->direct
 #ifdef RAVEN_VULKAN_WAYLAND_DMABUF
 					|| (entry.second->dmabuf && entry.second->dmabuf->raw_surface)
 #endif
@@ -408,8 +586,8 @@ static void barrier(VkCommandBuffer command, VkImage image, VkImageLayout from, 
 		&change);
 }
 
-// Takes the image from the external queue family once the guest's work is done, scales it into the host swap chain's image and hands it
-// back. The door returns once the blit is queued and the blit of the present before the previous one is done: the guest takes the images
+// Takes the image from the external queue family once the guest's work is done, copies or scales it into the host swap chain's image and
+// hands it back. The door returns once the blit is queued and the blit of the present before the previous one is done: the guest takes the images
 // of its last two presents again only after two more presents, or a settle. Out of date once the window's client area is not the images'
 // extent.
 VkResult VulkanPresenter::present(Shown &item, uint32_t image, int sync)
@@ -420,6 +598,8 @@ VkResult VulkanPresenter::present(Shown &item, uint32_t image, int sync)
 	const auto size = windows.size ? windows.size(item.window) : std::nullopt;
 	const VkResult answer = size && (size->first != item.extent.width || size->second != item.extent.height) ? VK_ERROR_OUT_OF_DATE_KHR
 		: VK_SUCCESS;
+	if (show_in_place(item, image, descriptor))
+		return answer;
 	auto &slot = item.slots[item.slot];
 	if (slot.busy) {
 		vkWaitForFences(device, 1, &slot.done, VK_TRUE, UINT64_MAX);
@@ -459,10 +639,17 @@ VkResult VulkanPresenter::present(Shown &item, uint32_t image, int sync)
 		family);
 	barrier(command, item.targets[target], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
 		VK_QUEUE_FAMILY_IGNORED);
-	const VkImageBlit region{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {int32_t(item.extent.width), int32_t(item.extent.height), 1}},
-		{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {int32_t(item.target_extent.width), int32_t(item.target_extent.height), 1}}};
-	vkCmdBlitImage(command, item.images[image], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, item.targets[target], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		1, &region, item.filter);
+	constexpr VkImageSubresourceLayers whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+	if (item.same) {
+		const VkImageCopy region{whole, {0, 0, 0}, whole, {0, 0, 0}, {item.extent.width, item.extent.height, 1}};
+		vkCmdCopyImage(command, item.images[image], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, item.targets[target], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			1, &region);
+	} else {
+		const VkImageBlit region{whole, {{0, 0, 0}, {int32_t(item.extent.width), int32_t(item.extent.height), 1}},
+			whole, {{0, 0, 0}, {int32_t(item.target_extent.width), int32_t(item.target_extent.height), 1}}};
+		vkCmdBlitImage(command, item.images[image], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, item.targets[target], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			1, &region, item.filter);
+	}
 	barrier(command, item.targets[target], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_QUEUE_FAMILY_IGNORED,
 		VK_QUEUE_FAMILY_IGNORED);
 	barrier(command, item.images[image], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, family,
@@ -685,7 +872,12 @@ void VulkanPresenter::serve()
 					if (result != VK_SUCCESS)
 						std::atomic_ref(ring->result).store(result, std::memory_order_release);
 					taken.store(done + 1, std::memory_order_release);
-					release_presents(*ring, done + 1 >= 2 ? done - 1 : 0);
+					if (item->direct) {
+						if (entry.image < item->images.size())
+							item->given.emplace_back(done + 1, entry.image);
+						release_presents(*ring, let_go(*item, done + 2));
+					} else
+						release_presents(*ring, done + 1 >= 2 ? done - 1 : 0);
 					worked = true;
 				}
 			}
@@ -695,7 +887,7 @@ void VulkanPresenter::serve()
 					if (item->dmabuf)
 						continue;
 #endif
-					if (item->ring && item->ring->free != item->ring->taken) {
+					if (item->ring && !item->direct && item->ring->free != item->ring->taken) {
 						settle(*item);
 						release_presents(*item->ring, item->ring->taken);
 					}
@@ -748,8 +940,7 @@ uint64_t VulkanPresenter::create_dmabuf(const raven_vulkan_swapchain &record)
 		return refused("dmabuf disabled or unsupported platform");
 	if (!(windows.size && windows.size(record.window)))
 		return refused("window is foreign or missing");
-	if (guest < 0)
-		guest = int(::syscall(SYS_pidfd_open, record.process, 0));
+	know_guest(record.process);
 	if (guest < 0)
 		return refused("cannot open guest pidfd");
 	if (!init_dmabuf())
@@ -782,7 +973,7 @@ bool VulkanPresenter::open_dmabuf_target(Shown &item)
 		return false;
 	// Do not attach dmabuf syncobj or tearing objects while a host Vulkan surface owns this window's wl_surface.
 	const bool ordinary_attached = std::any_of(shown.begin(), shown.end(), [&](const auto &entry) {
-		return entry.second.get() != &item && entry.second->window == item.window && entry.second->surface;
+		return entry.second.get() != &item && entry.second->window == item.window && (entry.second->surface || entry.second->direct);
 	});
 	if (ordinary_attached)
 		return false;
@@ -978,6 +1169,12 @@ bool VulkanPresenter::dispatch(std::string_view name)
 		process.return_api(size ? uint64_t(size->first) | uint64_t(size->second) << 32 : ~uint64_t(0));
 		return true;
 	}
+	// Whether the window's screen takes pixels with red first as they are: Wayland compositors do, and X11 visuals and the pixels another
+	// process shows have blue first.
+	if (is(RAVEN_VULKAN_DOOR_RGBA)) {
+		process.return_api(windows.platform == HostPlatform::wayland && windows.size && windows.size(a[0]));
+		return true;
+	}
 	if (is(RAVEN_VULKAN_DOOR_SHOWN)) {
 		process.return_api(!windows.shown || windows.shown(a[0]));
 		return true;
@@ -1031,6 +1228,19 @@ bool VulkanPresenter::dispatch(std::string_view name)
 			process.write_alone(a[0] + offsetof(raven_vulkan_swapchain, ring), places, sizeof places);
 		}
 		process.return_api(number);
+		return true;
+	}
+	if (is(RAVEN_VULKAN_DOOR_SHARE) || is(RAVEN_VULKAN_DOOR_OPEN)) {
+		raven_vulkan_share record{};
+		const bool done = process.read_alone(a[0], &record, sizeof record) && (is(RAVEN_VULKAN_DOOR_SHARE) ? share(record) : open(record)) &&
+			process.write_alone(a[0], &record, sizeof record);
+		process.return_api(uint64_t(int64_t(done ? VK_SUCCESS : VK_ERROR_INVALID_EXTERNAL_HANDLE)));
+		return true;
+	}
+	if (is(RAVEN_VULKAN_DOOR_FORGET)) {
+		if (const auto resource = shares.find(uint32_t(a[0])); resource != shares.end())
+			shares.erase(resource);
+		process.return_api(0);
 		return true;
 	}
 	const auto found = shown.find(a[0]);

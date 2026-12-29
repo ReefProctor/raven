@@ -14,6 +14,7 @@
 #include <vector>
 
 struct raven_vulkan_swapchain;
+struct raven_vulkan_share;
 
 namespace raven {
 
@@ -40,6 +41,8 @@ public:
 	// The doors' names, in the order the library numbers them (graphics/vulkan_inprocess.h).
 	static std::span<const std::string_view> doors();
 	bool dispatch(std::string_view name);
+	// Where the program's handles to shared memory are.
+	void set_handle_table(NativeObjects &table) { handle_table = &table; }
 
 private:
 	struct Shown;
@@ -52,11 +55,18 @@ private:
 	uint64_t attach_ring(Shown &shown);
 	void serve();
 	bool open_device(const raven_vulkan_swapchain &record);
+	void place_frames(Shown &shown);
+	std::optional<HostSurface> ordinary_surface(const Shown &shown);
+	bool show_in_place(Shown &shown, uint32_t image, int descriptor);
+	uint32_t let_go(Shown &shown, uint32_t next);
 	bool open_target(Shown &shown);
 	void close_target(Shown &shown);
 	void settle(Shown &shown);
 	void forget(Shown &shown, bool wait_dmabuf = true);
 	int take_descriptor(int guest);
+	void know_guest(int process);
+	bool share(raven_vulkan_share &record);
+	bool open(raven_vulkan_share &record);
 #ifdef RAVEN_VULKAN_WAYLAND_DMABUF
 	bool init_dmabuf();
 	uint64_t create_dmabuf(const raven_vulkan_swapchain &record);
@@ -68,6 +78,9 @@ private:
 
 	NativeProcess &process;
 	VulkanBridge::SurfaceSource windows;
+	NativeObjects *handle_table = nullptr;
+	// The resources of the program's shared memory by global number, once for each memory that has one.
+	std::multimap<uint32_t, std::shared_ptr<GpuShare>> shares;
 	std::mutex lock;
 	int guest = -1;
 	VkInstance instance = VK_NULL_HANDLE;

@@ -354,6 +354,8 @@ static void image_mapping_contracts(const std::string &bootstrap)
 			put(dynamic.data(), 0x3003, 0x12345678);
 			check(value(process.read_memory(dynamic.base() + 0x3003, 4)) == 0x12345678,
 				"dynamic image does not share parent storage");
+			process.write_memory(dynamic.base() + 0x3003, std::vector<uint8_t>{0x21, 0x43, 0x65, 0x07});
+			check(value(dynamic.data().subspan(0x3003, 4)) == 0x07654321, "a write into a dynamic image did not reach the parent's storage");
 			const auto after = process.context();
 			check(std::memcmp(&after.registers, &before.registers, sizeof(user_regs_struct)) == 0 &&
 				std::equal(before.xstate.begin(), before.xstate.begin() + 416, after.xstate.begin()),
@@ -774,6 +776,10 @@ int main(int argc, char **argv)
 		bytes = fixture({0x48, 0x89, 0xe0, 0x83, 0xe0, 15, 0x48, 0xc7, 0x44, 0x24, 32, 1, 0, 0, 0, 0xc3});
 		result = run(bytes);
 		check(result.stop == raven::NativeStop::returned && result.value == 8, "Windows x64 stack contract differs");
+		// movq rax, xmm6; movq rcx, xmm7; or rax, rcx; ret: a program finds nothing of the runtime in the vector registers.
+		bytes = fixture({0x66, 0x48, 0x0f, 0x7e, 0xf0, 0x66, 0x48, 0x0f, 0x7e, 0xf9, 0x48, 0x09, 0xc8, 0xc3});
+		result = run(bytes);
+		check(result.stop == raven::NativeStop::returned && result.value == 0, "a program starts with used vector registers");
 		bytes = fixture({0xc7, 0x05, 0xf6, 0x1f, 0, 0, 0x52, 0, 0, 0, 0xc3});
 		{
 			const raven::PEImage image(bytes);

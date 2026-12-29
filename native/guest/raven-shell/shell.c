@@ -17,7 +17,6 @@
 #include <shlobj.h>
 #include <servprov.h>
 #include <propsys.h>
-#include "writable_choice.h"
 #include <shellapi.h>
 #include <limits.h>
 #include <string.h>
@@ -374,7 +373,6 @@ typedef struct {
 	void *vtbl;
 	void *custom_vtbl; /* IFileDialogCustomize shares the object */
 	void *window_vtbl; /* IOleWindow shares the object too */
-	void *writable_vtbl; /* and the private interface of writable_choice.h */
 	LONG refs;
 	BOOL save;
 	DialogState state;
@@ -386,7 +384,6 @@ typedef struct {
 static FileDialog *dialog_of(void *self) { return (FileDialog *)self; }
 static FileDialog *dialog_of_custom(void *self) { return (FileDialog *)((char *)self - offsetof(FileDialog, custom_vtbl)); }
 static FileDialog *dialog_of_window(void *self) { return (FileDialog *)((char *)self - offsetof(FileDialog, window_vtbl)); }
-static FileDialog *dialog_of_writable(void *self) { return (FileDialog *)((char *)self - offsetof(FileDialog, writable_vtbl)); }
 
 static HRESULT STDMETHODCALLTYPE fd_query(void *self, REFIID iid, void **out)
 {
@@ -405,11 +402,6 @@ static HRESULT STDMETHODCALLTYPE fd_query(void *self, REFIID iid, void **out)
 	}
 	if (same_iid(iid, &IID_IOleWindow)) {
 		*out = &dialog->window_vtbl;
-		InterlockedIncrement(&dialog->refs);
-		return S_OK;
-	}
-	if (!dialog->save && same_iid(iid, &iid_raven_writable_choice)) {
-		*out = &dialog->writable_vtbl;
 		InterlockedIncrement(&dialog->refs);
 		return S_OK;
 	}
@@ -686,13 +678,6 @@ static HRESULT STDMETHODCALLTYPE ow_help(void *self, BOOL enter) { return E_NOTI
 
 static void *window_vtbl[] = { (void *)ow_query, (void *)ow_add_ref, (void *)ow_release, (void *)ow_window, (void *)ow_help };
 
-static HRESULT STDMETHODCALLTYPE wc_query(void *self, REFIID iid, void **out) { return fd_query(dialog_of_writable(self), iid, out); }
-static ULONG STDMETHODCALLTYPE wc_add_ref(void *self) { return fd_add_ref(dialog_of_writable(self)); }
-static ULONG STDMETHODCALLTYPE wc_release(void *self) { return fd_release(dialog_of_writable(self)); }
-static HRESULT STDMETHODCALLTYPE wc_allow(void *self) { dialog_of_writable(self)->state.writable = TRUE; return S_OK; }
-
-static void *writable_vtbl[] = { (void *)wc_query, (void *)wc_add_ref, (void *)wc_release, (void *)wc_allow };
-
 static HRESULT make_dialog(BOOL save, REFIID iid, void **out)
 {
 	FileDialog *dialog = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(FileDialog));
@@ -702,7 +687,6 @@ static HRESULT make_dialog(BOOL save, REFIID iid, void **out)
 	dialog->vtbl = save ? save_vtbl : open_vtbl;
 	dialog->custom_vtbl = custom_vtbl;
 	dialog->window_vtbl = window_vtbl;
-	dialog->writable_vtbl = writable_vtbl;
 	dialog->refs = 1;
 	dialog->save = save;
 	dialog->state.save = save;
@@ -866,15 +850,30 @@ static HRESULT create_instance(REFCLSID clsid, LPUNKNOWN outer, DWORD context, R
 	return raven_create_registered(clsid, outer, context, iid, out);
 }
 
+/* What a thread that never joined an apartment is told, unless others make the multithreaded one that it is then in. */
+HRESULT raven_com_ready(void)
+{
+	APTTYPE type;
+	APTTYPEQUALIFIER qualifier;
+	return CoGetApartmentType(&type, &qualifier);
+}
+
 HRESULT WINAPI CoCreateInstance(REFCLSID clsid, LPUNKNOWN outer, DWORD context, REFIID iid, LPVOID *out)
 {
-	return create_instance(clsid, outer, context, iid, out);
+	const HRESULT ready = raven_com_ready();
+	if (out && FAILED(ready))
+		*out = NULL;
+	return out && FAILED(ready) ? ready : create_instance(clsid, outer, context, iid, out);
 }
 
 HRESULT WINAPI CoGetClassObject(REFCLSID clsid, DWORD context, LPVOID server, REFIID iid, LPVOID *out)
 {
 	if (!out)
 		return E_INVALIDARG;
+	*out = NULL;
+	const HRESULT ready = raven_com_ready();
+	if (FAILED(ready))
+		return ready;
 	if (raven_own_class(clsid))
 		return raven_own_class_object(clsid, iid, out);
 	return raven_registered_class_object(clsid, context, iid, out);
@@ -891,7 +890,9 @@ HRESULT WINAPI CoCreateInstanceEx(REFCLSID clsid, LPUNKNOWN outer, DWORD context
 		results[index].pItf = NULL;
 		results[index].hr = E_NOINTERFACE;
 	}
-	const HRESULT result = create_instance(clsid, outer, context, &IID_IUnknown, (void **)&object);
+	HRESULT result = raven_com_ready();
+	if (SUCCEEDED(result))
+		result = create_instance(clsid, outer, context, &IID_IUnknown, (void **)&object);
 	if (FAILED(result)) {
 		for (DWORD index = 0; index < count; ++index)
 			results[index].hr = result;
@@ -1425,7 +1426,10 @@ HRESULT WINAPI SHDefExtractIconW(LPCWSTR file, int index, UINT flags, HICON *lar
 		*small = NULL;
 	if (!large && !small)
 		return extract_sized(file, -1, NULL, NULL, 0, large_size, small_size) > (UINT)(index < 0 ? 0 : index) ? S_OK : S_FALSE;
-	return extract_sized(file, index, large, small, 1, large_size, small_size) ? S_OK : S_FALSE;
+	if (extract_sized(file, index, large, small, 1, large_size, small_size))
+		return S_OK;
+	WCHAR found[MAX_PATH];
+	return SearchPathW(NULL, file, NULL, MAX_PATH, found, NULL) ? S_FALSE : E_FAIL;
 }
 
 UINT shell_icons(LPCWSTR file, int index, HICON *large, HICON *small, UINT count)

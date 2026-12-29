@@ -1,5 +1,6 @@
 #include "gdi.h"
 #include "mapping.h"
+#include "pixel_rows.h"
 
 #include <algorithm>
 #include <cmath>
@@ -75,7 +76,7 @@ uint32_t get_color(const DesktopBitmap &bitmap, const uint8_t *row, int64_t x)
 	case 8: return bitmap.palette[row[x]];
 	case 16: {
 		const uint32_t word = row[x * 2] | (uint32_t(row[x * 2 + 1]) << 8);
-		return (((word >> 10) & 31) * 255 / 31) | (((word >> 5) & 31) * 255 / 31) << 8 | ((word & 31) * 255 / 31) << 16;
+		return color_of_word(word, bitmap.masks[1] == green_of_six);
 	}
 	case 24: return uint32_t(row[x * 3 + 2]) | uint32_t(row[x * 3 + 1]) << 8 | uint32_t(row[x * 3]) << 16;
 	default: return uint32_t(row[x * 4 + 2]) | uint32_t(row[x * 4 + 1]) << 8 | uint32_t(row[x * 4]) << 16;
@@ -102,7 +103,8 @@ void put_color(const DesktopBitmap &bitmap, uint8_t *row, int64_t x, uint32_t co
 	}
 	case 8: row[x] = uint8_t(nearest_entry(bitmap.palette, color)); return;
 	case 16: {
-		const uint32_t word = ((color_red(color) >> 3) << 10) | ((color_green(color) >> 3) << 5) | (color_blue(color) >> 3);
+		const uint32_t word = bitmap.masks[1] == green_of_six ? (color_red(color) >> 3) << 11 | (color_green(color) >> 2) << 5 | color_blue(color) >> 3 :
+			(color_red(color) >> 3) << 10 | (color_green(color) >> 3) << 5 | color_blue(color) >> 3;
 		row[x * 2] = uint8_t(word); row[x * 2 + 1] = uint8_t(word >> 8);
 		return;
 	}
@@ -193,7 +195,7 @@ bool Painter::plot(int64_t x, int64_t y, uint32_t color, uint32_t rop2)
 		pixel[1] = uint8_t(color_green(color));
 		pixel[2] = uint8_t(color_red(color));
 		pixel[3] = 0;
-		dirty = true;
+		mark(x, y, x + 1, y + 1);
 		return true;
 	}
 	if (rop2 != 13) {
@@ -203,8 +205,49 @@ bool Painter::plot(int64_t x, int64_t y, uint32_t color, uint32_t rop2)
 			combine_raster(rop2, uint8_t(color_blue(color)), uint8_t(color_blue(below))) << 16;
 	}
 	put_color(bitmap, row, x, color);
-	dirty = true;
+	mark(x, y, x + 1, y + 1);
 	return true;
+}
+
+// A color as a 32-bit surface holds it.
+static uint32_t surface_pixel(uint32_t color)
+{
+	const uint8_t bytes[4] = {uint8_t(color_blue(color)), uint8_t(color_green(color)), uint8_t(color_red(color)), 0};
+	uint32_t pixel;
+	std::memcpy(&pixel, bytes, 4);
+	return pixel;
+}
+
+// Gives one color to an area of a 32-bit surface, all of which may be painted: writes its first row and repeats it.
+static void lay_color(Painter &painter, const DesktopRect &area, uint32_t color)
+{
+	const size_t bytes = size_t(area.right - area.left) * 4;
+	auto *const first = painter.pixel_pointer(area.left, area.top);
+	const auto pixel = surface_pixel(color);
+	for (size_t i = 0; i < bytes; i += 4)
+		std::memcpy(first + i, &pixel, 4);
+	if (area.bottom - area.top > 1) {
+		auto *const second = painter.pixel_pointer(area.left, area.top + 1);
+		copy_rows(second, second - first, first, 0, bytes, int64_t(area.bottom) - area.top - 1);
+	}
+	painter.mark(area.left, area.top, area.right, area.bottom);
+}
+
+void Painter::cover(int64_t left, int64_t top, int64_t right, int64_t bottom, uint32_t color)
+{
+	left = std::max<int64_t>(left, 0); top = std::max<int64_t>(top, 0);
+	right = std::min<int64_t>(right, bitmap.width); bottom = std::min<int64_t>(bottom, bitmap.height);
+	if (left >= right || top >= bottom)
+		return;
+	for (const auto &area : dc.paintable(left, top, right, bottom)) {
+		if (bitmap.depth == 32) {
+			lay_color(*this, area, color);
+			continue;
+		}
+		for (int64_t y = area.top; y < area.bottom; ++y)
+			for (int64_t x = area.left; x < area.right; ++x)
+				plot(x, y, color);
+	}
 }
 
 void Painter::fill(int64_t left, int64_t top, int64_t right, int64_t bottom, const DesktopBrush &brush)
@@ -219,18 +262,7 @@ void Painter::fill(int64_t left, int64_t top, int64_t right, int64_t bottom, con
 	const bool solid = brush.style == 0 && brush.pattern.empty();
 	for (const auto &area : dc.paintable(x0, y0, x1, y1)) {
 		if (solid && dc.rop2 == 13 && bitmap.depth == 32) {
-			// The common solid copy writes the first row of each visible rectangle and repeats it.
-			const size_t bytes = size_t(area.right - area.left) * 4;
-			auto *first = row_pointer(area.top) + size_t(area.left) * 4;
-			for (size_t i = 0; i < bytes; i += 4) {
-				first[i] = uint8_t(color_blue(brush.color));
-				first[i + 1] = uint8_t(color_green(brush.color));
-				first[i + 2] = uint8_t(color_red(brush.color));
-				first[i + 3] = 0;
-			}
-			for (int64_t y = area.top + 1; y < area.bottom; ++y)
-				std::memcpy(row_pointer(y) + size_t(area.left) * 4, first, bytes);
-			dirty = true;
+			lay_color(*this, area, brush.color);
 			continue;
 		}
 		for (int64_t y = area.top; y < area.bottom; ++y)
@@ -262,6 +294,72 @@ void Painter::stamp(int64_t x, int64_t y, const DesktopPen &pen)
 				plot(px + dx, py + dy, pen.color, dc.rop2);
 }
 
+// The same pixels as line's for a solid pen one pixel wide on a 32-bit surface, written straight away where one rectangle holds all that
+// may be painted of the line; false when more than one does.
+bool Painter::thin_line(int64_t x0, int64_t y0, int64_t x1, int64_t y1, uint32_t color, bool include_end)
+{
+	const int64_t dx = std::llabs(x1 - x0), dy = std::llabs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+	const int64_t x = x0 + dc.origin_x, y = y0 + dc.origin_y, end_x = x1 + dc.origin_x, end_y = y1 + dc.origin_y;
+	const int64_t left = std::max<int64_t>(std::min(x, end_x), 0), top = std::max<int64_t>(std::min(y, end_y), 0);
+	const int64_t right = std::min<int64_t>(std::max(x, end_x) + 1, bitmap.width), bottom = std::min<int64_t>(std::max(y, end_y) + 1, bitmap.height);
+	if (left >= right || top >= bottom)
+		return true;
+	const auto areas = dc.paintable(left, top, right, bottom);
+	if (areas.size() > 1)
+		return false;
+	if (areas.empty())
+		return true;
+	const auto area = areas.front();
+	// The line takes a step along its longer axis for each pixel. How many it has taken along the other by pixel k is the whole part of
+	// (2 * k * minor + major - tie) / (2 * major): a point halfway between two pixels goes to the one line would choose.
+	const bool wide = dx >= dy;
+	const int64_t major = wide ? dx : dy, minor = wide ? dy : dx, tie = (wide ? sy : sx) > 0;
+	struct Axis {
+		int64_t start, sign, low, high;
+		// The steps after which the line is inside the area on this axis: from the first to the one before the second.
+		std::pair<int64_t, int64_t> inside() const
+		{
+			return sign > 0 ? std::pair{low - start, high - start} : std::pair{start - high + 1, start - low + 1};
+		}
+	};
+	const Axis across{x, sx, area.left, area.right}, down{y, sy, area.top, area.bottom};
+	const Axis &along = wide ? across : down, &aside = wide ? down : across;
+	auto [first, last] = along.inside();
+	first = std::max<int64_t>(first, 0);
+	last = std::min(last, major + include_end);
+	const auto [least, most] = aside.inside();
+	// The first pixel that has taken that many steps along the shorter axis.
+	const auto reaches = [&](int64_t steps) -> int64_t {
+		if (steps <= 0)
+			return 0;
+		return minor ? (2 * major * steps - major + tie + 2 * minor - 1) / (2 * minor) : INT64_MAX;
+	};
+	first = std::max(first, reaches(least));
+	last = most <= 0 ? 0 : std::min(last, reaches(most));
+	if (first >= last)
+		return true;
+	// The fraction has 42 bits: rounded up, it is right for every pixel of the longest line line draws, of 2^20.
+	constexpr unsigned fraction = 42;
+	const uint64_t slope = major ? ((uint64_t(minor) << fraction) + uint64_t(major) - 1) / uint64_t(major) : 0;
+	uint64_t taken = (major ? ((uint64_t(major - tie) << fraction) + 2 * uint64_t(major) - 1) / (2 * uint64_t(major)) : 0) + uint64_t(first) * slope;
+	const auto point = [&](int64_t step, uint64_t beside) {
+		const int64_t other = int64_t(beside >> fraction);
+		return wide ? std::pair{x + step * sx, y + other * sy} : std::pair{x + other * sx, y + step * sy};
+	};
+	const auto [first_x, first_y] = point(first, taken);
+	const auto [last_x, last_y] = point(last - 1, taken + uint64_t(last - 1 - first) * slope);
+	const auto pixel = surface_pixel(color);
+	const ptrdiff_t row = sy * ptrdiff_t(row_bytes(bitmap)) * (bitmap.top_down ? 1 : -1), column = sx * 4;
+	const ptrdiff_t ahead = wide ? column : row, beside = wide ? row : column;
+	const int64_t before = int64_t(taken >> fraction);
+	uint8_t *place = pixel_pointer(first_x, first_y);
+	// The place along the longer axis is a pointer to a pixel of the line only with the steps beside it, so it stays a number.
+	for (ptrdiff_t reached = 0, count = last - first; count > 0; --count, reached += ahead, taken += slope)
+		std::memcpy(place + (reached + (int64_t(taken >> fraction) - before) * beside), &pixel, 4);
+	mark(std::min(first_x, last_x), std::min(first_y, last_y), std::max(first_x, last_x) + 1, std::max(first_y, last_y) + 1);
+	return true;
+}
+
 void Painter::line(int64_t x0, int64_t y0, int64_t x1, int64_t y1, const DesktopPen &pen, bool include_end, Stroke &stroke)
 {
 	if (pen.hollow)
@@ -272,6 +370,10 @@ void Painter::line(int64_t x0, int64_t y0, int64_t x1, int64_t y1, const Desktop
 	const int64_t sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
 	int64_t error = dx - dy, x = x0, y = y0;
 	const bool dashed = pen.style >= 1 && pen.style <= 4 && pen.width <= 1 && !pen.geometric;
+	if (!dashed && pen.width <= 1 && bitmap.depth == 32 && dc.rop2 == 13 && thin_line(x0, y0, x1, y1, pen.color, include_end)) {
+		stroke.distance += std::max(dx, dy) + include_end;
+		return;
+	}
 	const auto &dash = dash_patterns[dashed ? pen.style : 0];
 	int64_t total = 0;
 	if (dashed)
@@ -536,6 +638,32 @@ bool blit(DesktopObjects &objects, DesktopDC &destination, int32_t dx, int32_t d
 	if (abs_dw > 32768 || abs_dh > 32768)
 		throw uint32_t(87);
 	const bool same_bitmap = uses_source && source.bitmap == &painter.bitmap;
+	if (rop == rop_srccopy && abs_dw == abs_sw && abs_dh == abs_sh && !flip_x && !flip_y && source.bitmap->depth == 32 && painter.bitmap.depth == 32) {
+		// A straight copy moves the visible part of each row at once.
+		const int64_t device_left = dest_left + destination.origin_x, device_top = dest_top + destination.origin_y;
+		const int64_t left = device_left + std::max<int64_t>({0, -device_left, -src_left}), top = device_top + std::max<int64_t>({0, -device_top, -src_top});
+		const int64_t right = device_left + std::min<int64_t>({abs_dw, painter.bitmap.width - device_left, source.bitmap->width - src_left});
+		const int64_t bottom = device_top + std::min<int64_t>({abs_dh, painter.bitmap.height - device_top, source.bitmap->height - src_top});
+		if (left >= right || top >= bottom)
+			return false;
+		const auto areas = destination.paintable(left, top, right, bottom);
+		// Within one bitmap the rows go in the order that reads each before it is written, which one rectangle alone allows.
+		if (!same_bitmap || areas.size() < 2) {
+			const int64_t across = src_left - device_left, down = src_top - device_top;
+			for (const auto &area : areas) {
+				const size_t bytes = size_t(area.right - area.left) * 4;
+				const int64_t first = down < 0 ? area.bottom - 1 : area.top, step = down < 0 ? -1 : 1, rows = int64_t(area.bottom) - area.top;
+				uint8_t *to = painter.pixel_pointer(area.left, first);
+				const uint8_t *from = source.raw(area.left + across, first + down);
+				// The rows of a bitmap lie evenly, so the second tells how far each is from the one before.
+				const ptrdiff_t to_next = rows > 1 ? painter.pixel_pointer(area.left, first + step) - to : 0;
+				const ptrdiff_t from_next = rows > 1 ? source.raw(area.left + across, first + step + down) - from : 0;
+				copy_rows(to, to_next, from, from_next, bytes, rows);
+				painter.mark(area.left, area.top, area.right, area.bottom);
+			}
+			return painter.changed();
+		}
+	}
 	std::vector<uint8_t> snapshot;
 	DesktopBitmap snapshot_bitmap;
 	if (same_bitmap) {
@@ -550,12 +678,6 @@ bool blit(DesktopObjects &objects, DesktopDC &destination, int32_t dx, int32_t d
 	const int64_t brush_base_x = int64_t(destination.origin_x) - destination.user_dx + destination.brush_org_x;
 	const int64_t brush_base_y = int64_t(destination.origin_y) - destination.user_dy + destination.brush_org_y;
 	const bool destination_mono = painter.bitmap.depth == 1 && painter.bitmap.palette.empty();
-	const bool fast_copy = rop == rop_srccopy && uses_source && abs_dw == abs_sw && abs_dh == abs_sh && !flip_x && !flip_y &&
-		source.bitmap->depth == 32 && painter.bitmap.depth == 32;
-	std::vector<DesktopRect> copy_areas;
-	if (fast_copy)
-		copy_areas = destination.paintable(dest_left + destination.origin_x, dest_top + destination.origin_y,
-			dest_left + destination.origin_x + abs_dw, dest_top + destination.origin_y + abs_dh);
 	for (int64_t row = 0; row < abs_dh; ++row) {
 		const int64_t device_y = dest_top + row + destination.origin_y;
 		if (device_y < 0 || device_y >= painter.bitmap.height)
@@ -564,22 +686,6 @@ bool blit(DesktopObjects &objects, DesktopDC &destination, int32_t dx, int32_t d
 		const int64_t source_y = src_top + (flip_y ? abs_sh - 1 - source_row_index : source_row_index);
 		if (uses_source && (source_y < 0 || source_y >= source.bitmap->height))
 			continue;
-		if (fast_copy) {
-			// A straight copy moves the visible part of each row at once.
-			const int64_t device_left = dest_left + destination.origin_x;
-			const int64_t first = std::max<int64_t>({0, -device_left, -src_left});
-			const int64_t last = std::min<int64_t>({abs_dw, painter.bitmap.width - device_left, source.bitmap->width - src_left});
-			for (const auto &area : copy_areas) {
-				if (device_y < area.top || device_y >= area.bottom)
-					continue;
-				const int64_t from = std::max<int64_t>(device_left + first, area.left), to = std::min<int64_t>(device_left + last, area.right);
-				if (from >= to)
-					continue;
-				std::memcpy(painter.pixel_pointer(from, device_y), source.raw(src_left + (from - device_left), source_y), size_t(to - from) * 4);
-				painter.mark();
-			}
-			continue;
-		}
 		for (int64_t column = 0; column < abs_dw; ++column) {
 			const int64_t device_x = dest_left + column + destination.origin_x;
 			if (device_x < 0 || device_x >= painter.bitmap.width || !painter.visible(device_x, device_y))
@@ -604,7 +710,7 @@ bool blit(DesktopObjects &objects, DesktopDC &destination, int32_t dx, int32_t d
 				}
 				for (int channel = 0; channel < 4; ++channel)
 					target[channel] = combine_ternary(rop, pattern[channel], from[channel], target[channel]);
-				painter.mark();
+				painter.mark(device_x, device_y, device_x + 1, device_y + 1);
 				continue;
 			}
 			const uint32_t destination_color = painter.read(device_x, device_y);

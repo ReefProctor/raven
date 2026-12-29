@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 #include <optional>
+#include <span>
 
 namespace raven {
 
@@ -84,6 +85,98 @@ std::optional<Node> find_node(std::span<const uint8_t> block, std::u16string_vie
 
 }
 
+namespace {
+
+// One read: a stream iterator takes seconds over a library of hundreds of megabytes.
+std::vector<uint8_t> whole_file(const std::filesystem::path &path)
+{
+	std::ifstream stream(path, std::ios::binary | std::ios::ate);
+	const auto size = stream.tellg();
+	std::vector<uint8_t> bytes(size > 0 ? static_cast<size_t>(size) : 0);
+	stream.seekg(0);
+	if (size > 0 && !stream.read(reinterpret_cast<char *>(bytes.data()), size))
+		bytes.resize(static_cast<size_t>(stream.gcount()));
+	return bytes;
+}
+
+std::optional<std::vector<uint8_t>> version_resource(std::span<const uint8_t> bytes, uint32_t &error)
+{
+	try {
+		const PEImage image(bytes);
+		if (const auto versions = image.resources(rt_version); !versions.empty()) {
+			const auto data = image.file_span(versions.front().data_address, versions.front().size);
+			return std::vector<uint8_t>(data.begin(), data.end());
+		}
+		error = 1813;
+	} catch (const std::runtime_error &) {
+		error = 193;
+	}
+	return std::nullopt;
+}
+
+// A file as COMPRESS.EXE makes it: runs of eight items, plain bytes or copies of earlier ones out of a window of 4096. Any other file is
+// what it is.
+std::vector<uint8_t> expanded(std::vector<uint8_t> bytes)
+{
+	static constexpr uint8_t magic[] = {'S', 'Z', 'D', 'D', 0x88, 0xf0, 0x27, 0x33, 'A'};
+	if (bytes.size() < 14 || !std::equal(std::begin(magic), std::end(magic), bytes.begin()))
+		return bytes;
+	const size_t size = bytes[10] | bytes[11] << 8 | bytes[12] << 16 | size_t(bytes[13]) << 24;
+	std::vector<uint8_t> window(4096, ' '), result;
+	size_t place = 4096 - 16, at = 14;
+	const auto put = [&](uint8_t byte) {
+		result.push_back(byte);
+		window[place] = byte;
+		place = (place + 1) % window.size();
+	};
+	while (at < bytes.size() && result.size() < size) {
+		const uint8_t plain = bytes[at++];
+		for (int bit = 0; bit < 8 && at < bytes.size() && result.size() < size; ++bit) {
+			if (plain >> bit & 1) {
+				put(bytes[at++]);
+				continue;
+			}
+			if (at + 1 >= bytes.size())
+				return result;
+			const size_t from = bytes[at] | size_t(bytes[at + 1] & 0xf0) << 4;
+			const int length = (bytes[at + 1] & 15) + 3;
+			at += 2;
+			for (int i = 0; i < length && result.size() < size; ++i)
+				put(window[(from + size_t(i)) % window.size()]);
+		}
+	}
+	return result;
+}
+
+// What VerInstallFile compares of two files.
+struct FileVersion {
+	uint64_t version = 0;
+	uint32_t type = 0, subtype = 0;
+	uint16_t language = 0, page = 0;
+};
+
+std::optional<FileVersion> version_of(const std::vector<uint8_t> &bytes)
+{
+	uint32_t error = 0;
+	const auto block = version_resource(bytes, error);
+	const auto root = block ? find_node(*block, u"") : std::nullopt;
+	if (!root || root->value_size < 52)
+		return std::nullopt;
+	const auto field = [&](size_t at) {
+		uint32_t value;
+		std::memcpy(&value, block->data() + root->value_offset + at, 4);
+		return value;
+	};
+	FileVersion result{.version = uint64_t(field(8)) << 32 | field(12), .type = field(36), .subtype = field(40)};
+	if (const auto translation = find_node(*block, u"VarFileInfo\\Translation"); translation && translation->value_size >= 4) {
+		std::memcpy(&result.language, block->data() + translation->value_offset, 2);
+		std::memcpy(&result.page, block->data() + translation->value_offset + 2, 2);
+	}
+	return result;
+}
+
+}
+
 void register_version_api(ApiRegistry &registry, KernelContext &context)
 {
 	auto &paths = context.paths;
@@ -92,27 +185,12 @@ void register_version_api(ApiRegistry &registry, KernelContext &context)
 	const auto load = [&paths, &modules](ApiCall &call, std::u16string name) -> std::optional<std::vector<uint8_t>> {
 		const auto resolved = paths.resolve(name);
 		if (resolved && resolved->exists && std::filesystem::is_regular_file(resolved->host)) {
-			// One read of the whole file: a stream iterator takes seconds over a library of hundreds of megabytes.
-			std::ifstream stream(resolved->host, std::ios::binary | std::ios::ate);
-			const auto size = stream.tellg();
-			std::vector<uint8_t> bytes(size > 0 ? static_cast<size_t>(size) : 0);
-			stream.seekg(0);
-			if (size > 0 && !stream.read(reinterpret_cast<char *>(bytes.data()), size))
-				bytes.resize(static_cast<size_t>(stream.gcount()));
-			try {
-				const PEImage image(bytes);
-				for (const auto &resource : image.resources()) {
-					const auto *type = std::get_if<uint32_t>(&resource.type);
-					if (type && *type == rt_version) {
-						const auto data = image.file_span(resource.data_address, resource.size);
-						return std::vector<uint8_t>(data.begin(), data.end());
-					}
-				}
-			} catch (const std::runtime_error &) {
-				call.set_last_error(193);
-				return std::nullopt;
-			}
-			call.set_last_error(1813);
+			uint32_t error = 0;
+			// Mapped, not read: the resource is a few hundred bytes of a file that may be large.
+			const auto file = ModuleBytes::map(resolved->host);
+			if (auto block = version_resource(file ? std::span<const uint8_t>(*file) : std::span<const uint8_t>(), error))
+				return block;
+			call.set_last_error(error);
 			return std::nullopt;
 		}
 		auto base = name.substr(name.find_last_of(u"\\/") == name.npos ? 0 : name.find_last_of(u"\\/") + 1);
@@ -169,6 +247,144 @@ void register_version_api(ApiRegistry &registry, KernelContext &context)
 	registry.add("GetFileVersionInfoW", 4, [info_of](ApiCall &call) { info_of(call, 0, 2, 3, false); });
 	registry.add("GetFileVersionInfoA", 4, [info_of](ApiCall &call) { info_of(call, 0, 2, 3, true); });
 	registry.add("GetFileVersionInfoExW", 5, [info_of](ApiCall &call) { info_of(call, 1, 3, 4, false); });
+	registry.add("GetFileVersionInfoExA", 5, [info_of](ApiCall &call) { info_of(call, 1, 3, 4, true); });
+	registry.add("GetFileVersionInfoSizeExA", 3, [load, name_at](ApiCall &call) {
+		const auto data = load(call, name_at(call, 1, true));
+		if (call[2]) call.store<uint32_t>(call[2], 0);
+		call.ret(data ? data->size() * 2 + 4 : 0);
+	});
+	const auto joined = [](const std::u16string &folder, const std::u16string &name) {
+		return folder.empty() || folder.ends_with(u'\\') || folder.ends_with(u'/') ? folder + name : folder + u"\\" + name;
+	};
+	const auto text_at = [](ApiCall &call, size_t index, bool wide) {
+		return !call[index] ? std::u16string() : wide ? call.wide(call[index]) : from_ansi(call.narrow(call[index]), system_ansi_page());
+	};
+	const auto encoded = [](const std::u16string &text, bool wide) {
+		std::vector<uint8_t> bytes;
+		if (wide) {
+			bytes.resize(text.size() * 2);
+			std::memcpy(bytes.data(), text.data(), bytes.size());
+		} else {
+			const auto narrow = to_ansi(text, system_ansi_page());
+			bytes.assign(narrow.begin(), narrow.end());
+		}
+		bytes.resize(bytes.size() + (wide ? 2 : 1));
+		return bytes;
+	};
+	// Leaves the characters a text takes with its end at the count; false when the buffer holds fewer.
+	const auto answer = [encoded](ApiCall &call, size_t buffer, size_t count, const std::u16string &text, bool wide) {
+		if (!call[count])
+			return true;
+		const auto bytes = encoded(text, wide);
+		const auto needed = uint32_t(bytes.size() / (wide ? 2 : 1)), room = call.load<uint32_t>(call[count]);
+		call.store<uint32_t>(call[count], needed);
+		if (room < needed)
+			return false;
+		if (call[buffer])
+			call.write(call[buffer], bytes);
+		return true;
+	};
+	for (const bool wide : {true, false}) {
+		const std::string suffix = wide ? "W" : "A";
+		// VerFindFile(flags, file, windows folder, program's folder, current folder, its size, recommended folder, its size)
+		registry.add("VerFindFile" + suffix, 8, [&paths, joined, text_at, answer, wide](ApiCall &call) {
+			constexpr uint32_t shared_file = 1, elsewhere = 1, small_buffer = 4;
+			const std::u16string windows = u"C:\\Windows", system = u"C:\\Windows\\System32";
+			const auto name = text_at(call, 1, wide), own = text_at(call, 3, wide);
+			const bool shared = call.u32(0) & shared_file;
+			const auto wanted = shared ? system : own;
+			std::u16string current;
+			for (const auto &folder : {wanted, windows, system, own}) {
+				const auto found = !folder.empty() && !name.empty() ? paths.resolve(joined(folder, name)) : std::nullopt;
+				if (found && found->exists) {
+					current = folder;
+					break;
+				}
+			}
+			uint32_t result = equal_fold(current, wanted) && !current.empty() ? 0 : elsewhere;
+			const bool told = answer(call, 4, 5, current, wide);
+			if (!answer(call, 6, 7, wanted, wide) || !told)
+				result |= small_buffer;
+			call.ret(result);
+		});
+		// VerInstallFile(flags, source, name, source folder, destination, current folder, temporary file, its size)
+		registry.add("VerInstallFile" + suffix, 8, [&paths, joined, text_at, answer, wide](ApiCall &call) {
+			constexpr uint32_t force = 1, keep_old = 2;
+			constexpr uint32_t temporary_left = 1, mismatch = 2, older = 4, other_language = 8, other_page = 0x10, other_type = 0x20, write_protected = 0x40,
+				cannot_create = 0x800, cannot_delete_current = 0x2000, cannot_rename = 0x4000, cannot_read_source = 0x10000, small_buffer = 0x40000;
+			const uint32_t flags = call.u32(0);
+			const auto name = text_at(call, 1, wide), folder = text_at(call, 4, wide), current = text_at(call, 5, wide);
+			const auto own = call[2] ? text_at(call, 2, wide) : name;
+			auto source = paths.resolve(joined(text_at(call, 3, wide), name));
+			// A compressed file has an underscore for the last letter of its name.
+			if ((!source || !source->exists) && !name.empty())
+				source = paths.resolve(joined(text_at(call, 3, wide), name.substr(0, name.size() - 1) + u"_"));
+			std::error_code error;
+			if (!source || !source->exists || !std::filesystem::is_regular_file(source->host, error)) {
+				call.ret(cannot_read_source);
+				return;
+			}
+			const auto target = paths.resolve(joined(folder, own));
+			if (!target || !target->parent_exists || !target->writable) {
+				call.ret(cannot_create);
+				return;
+			}
+			const auto bytes = expanded(whole_file(source->host));
+			uint32_t result = 0;
+			if (target->exists) {
+				if (const auto held = version_of(whole_file(target->host)); held && !(flags & force)) {
+					const auto offered = version_of(bytes);
+					if (!offered || offered->version < held->version)
+						result |= mismatch | older;
+					if (offered && offered->language != held->language)
+						result |= mismatch | other_language;
+					if (offered && offered->page != held->page)
+						result |= mismatch | other_page;
+					if (offered && (offered->type != held->type || offered->subtype != held->subtype))
+						result |= mismatch | other_type;
+				}
+				if ((std::filesystem::status(target->host, error).permissions() & std::filesystem::perms::owner_write) == std::filesystem::perms::none) {
+					call.ret(result | write_protected);
+					return;
+				}
+			}
+			std::u16string temporary;
+			std::filesystem::path file;
+			for (int number = 0; number < 1000; ++number) {
+				const auto digits = std::to_string(1000 + number).substr(1);
+				temporary = u"temp." + std::u16string(digits.begin(), digits.end());
+				file = target->host.parent_path() / to_utf8(temporary);
+				if (!std::filesystem::exists(file, error))
+					break;
+			}
+			{
+				std::ofstream stream(file, std::ios::binary | std::ios::trunc);
+				stream.write(reinterpret_cast<const char *>(bytes.data()), std::streamsize(bytes.size()));
+				if (!stream.flush()) {
+					stream.close();
+					std::filesystem::remove(file, error);
+					call.ret(result | cannot_create);
+					return;
+				}
+			}
+			if (result) {
+				// The program may put the file it was given the name of in place itself.
+				call.ret(result | temporary_left | (answer(call, 6, 7, temporary, wide) ? 0 : small_buffer));
+				return;
+			}
+			std::filesystem::last_write_time(file, std::filesystem::last_write_time(source->host, error), error);
+			std::filesystem::rename(file, target->host, error);
+			if (error) {
+				call.ret(cannot_rename | temporary_left | (answer(call, 6, 7, temporary, wide) ? 0 : small_buffer));
+				return;
+			}
+			const auto old = current.empty() ? std::nullopt : paths.resolve(joined(current, own));
+			if (old && old->exists && !(flags & keep_old) && !std::filesystem::equivalent(old->host, target->host, error) &&
+				(!old->writable || !std::filesystem::remove(old->host, error)))
+				result |= cannot_delete_current;
+			call.ret(result);
+		});
+	}
 	const auto query = [name_at, store_pointer, &context](ApiCall &call, bool ansi) {
 		if (!call[0] || !call[1]) {
 			call.fail(87);

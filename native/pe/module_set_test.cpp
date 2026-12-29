@@ -1,10 +1,15 @@
+#include "in_parallel.h"
 #include "module_set.h"
 
 #include <algorithm>
+#include <atomic>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
+#include <unistd.h>
 
 static void check(bool condition, const char *message)
 {
@@ -112,9 +117,40 @@ static void rejected(const std::function<void()> &operation)
 	throw std::runtime_error("invalid export or module graph was accepted");
 }
 
+static void parallel()
+{
+	std::vector<std::atomic<int>> done(500);
+	raven::in_parallel(done.size(), [&](size_t index) { ++done[index]; });
+	check(std::ranges::all_of(done, [](const auto &times) { return times == 1; }), "a piece of parallel work was lost or done twice");
+	raven::in_parallel(0, [](size_t) { throw std::logic_error("no work"); });
+	auto counted = raven::beside([&] { return std::ranges::count_if(done, [](const auto &times) { return times == 1; }); });
+	check(counted.get() == 500, "work beside the thread lost its result");
+	auto failing = raven::beside([]() -> int { throw std::out_of_range("beside"); });
+	bool thrown = false;
+	try {
+		failing.get();
+	} catch (const std::out_of_range &) {
+		thrown = true;
+	}
+	check(thrown, "a failure in work beside the thread was lost");
+	std::atomic<int> others = 0;
+	bool failed = false;
+	try {
+		raven::in_parallel(20, [&](size_t index) {
+			if (index == 3)
+				throw std::out_of_range("third");
+			++others;
+		});
+	} catch (const std::out_of_range &) {
+		failed = true;
+	}
+	check(failed && others == 19, "a failure in parallel work was lost or stopped the rest");
+}
+
 int main()
 {
 	try {
+		parallel();
 		for (bool is_64 : {false, true}) {
 			const uint64_t root_base = is_64 ? 0x140000000ULL : 0x400000;
 			const uint64_t facade_base = root_base + 0x100000;
@@ -128,7 +164,7 @@ int main()
 			exports(target, is_64, "");
 			const auto decoded = raven::PEImage(facade).exports();
 			check(decoded.size() == 3 && decoded[0].ordinal == 7 && decoded[0].address == 0x1000 &&
-				decoded[0].names == std::vector<std::string>{"Alias", "Function"} &&
+				std::ranges::equal(decoded[0].names, std::vector<std::string>{"Alias", "Function"}) &&
 				decoded[1].address == 0 && decoded[2].forwarder == "TARGET.#7", "export table identities differ");
 			raven::ModuleSet modules;
 			auto &main = modules.add("program.exe", root, root_base);
@@ -157,6 +193,22 @@ int main()
 				check(rebased.bind_imports() == 2 && read(client.loaded.data(), 0x1380 + width, width) == target_base + 0x11000 &&
 					read(dependency.loaded.data(), 0x1520, width) == target_base + 0x11000,
 					"forwarded IAT or relocation retained the dependency's preferred base");
+				// A module made ahead is the one a set makes itself, at the address its file asks for or moved.
+				for (const uint64_t base : {target_base, target_base + 0x10000}) {
+					const auto file = std::filesystem::temp_directory_path() / ("raven-prepared-" + std::to_string(::getpid()) + ".dll");
+					std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char *>(relocated.data()), std::streamsize(relocated.size()));
+					raven::prepare_modules({{"absent.dll", file.string() + ".absent"}, {"target", file}});
+					raven::ModuleSet ahead, plain;
+					auto &made = ahead.add("target", std::move(*raven::ModuleBytes::map(file)), base);
+					auto &expected = plain.add("target", relocated, base);
+					ahead.bind_imports();
+					std::filesystem::remove(file);
+					check(made.loaded.base() == base && made.exports.size() == expected.exports.size() &&
+						std::ranges::equal(made.loaded.data(), expected.loaded.data()), "a module made ahead differs from one the set makes");
+				}
+				raven::ModuleSet given;
+				auto &taken = given.add(std::make_unique<raven::PEModule>("target.dll", relocated, target_base + 0x10000));
+				check(given.all().at("target.dll").get() == &taken && taken.loaded.base() == target_base + 0x10000, "a set lost a module made for it");
 				raven::ModuleSet automatic;
 				auto &automatic_client = automatic.add("main.exe", root);
 				automatic.add("facade", facade);

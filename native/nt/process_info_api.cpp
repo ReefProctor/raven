@@ -1,4 +1,5 @@
 #include "access_token.h"
+#include "loader.h"
 #include "child_process.h"
 #include "elevation.h"
 #include "file_objects.h"
@@ -351,7 +352,7 @@ void register_process_info_api(ApiRegistry &registry, KernelContext &context)
 			else call.fail(error);
 		};
 		try {
-			call.process.validate_write_memory(call[output], call.pointer_width());
+			call.write(call[output], call.read(call[output], call.pointer_width()));
 			const bool own = is_self(call[0]);
 			const auto other = objects.object_as<ProcessObject>(call[0]);
 			if (!own && (!other || other->exited())) {
@@ -1062,9 +1063,7 @@ void register_process_info_api(ApiRegistry &registry, KernelContext &context)
 	};
 	// The program's own path for the executable; the libraries beside it, or the system directory for those the runtime supplies.
 	const auto module_path = [&context](const PEModule &module) {
-		const auto name = from_utf8(module.name);
-		return &module == &context.entry ? context.launch.image_path : module.runtime_api ? u"C:\\Windows\\System32\\" + name :
-			!module.file.empty() ? context.paths.dos(module.file) : context.paths.library_location(context.launch.image_path, name, context.entry.image.is_64);
+		return module_location(module, context.entry, context.launch.image_path, context.paths);
 	};
 	registry.add("EnumProcessModules", 4, [is_self, module_list](ApiCall &call) {
 		if (!is_self(call[0]) || !call[3]) {
@@ -1092,51 +1091,6 @@ void register_process_info_api(ApiRegistry &registry, KernelContext &context)
 			call.store_pointer(call[1] + index * width, list[index]->loaded.base());
 		call.ret(1);
 	});
-	// dbghelp's walk over the loaded modules: the callback takes each one's name, base and size and ends the walk with zero. The base is 64
-	// bits wide in the forms of that name, two words of a 32-bit program's call.
-	struct ModuleWalk {
-		const char *name;
-		bool wide, base64;
-	};
-	for (const auto &walk : {ModuleWalk{"EnumerateLoadedModules", false, false}, {"EnumerateLoadedModules64", false, true}, {"EnumerateLoadedModulesEx", false, true},
-			{"EnumerateLoadedModulesW64", true, true}, {"EnumerateLoadedModulesExW", true, true}})
-		registry.add(walk.name, 3, [is_self, module_list, module_path, &context, walk](ApiCall &call) {
-			if (!call[1] || !is_self(call[0])) {
-				call.fail(call[1] ? 6 : 87);
-				return;
-			}
-			struct Module {
-				std::u16string path;
-				uint64_t base;
-				uint32_t size;
-			};
-			std::vector<Module> list;
-			for (const auto *module : module_list())
-				list.push_back({module_path(*module), module->loaded.base(), uint32_t(module->image.image_size)});
-			for (const auto &module : list) {
-				const auto narrow = to_ansi(module.path, system_ansi_page());
-				const auto name = context.allocator.allocate((module.path.size() + 1) * 2, true);
-				if (!name) {
-					call.fail(8);
-					return;
-				}
-				if (walk.wide)
-					call.put_wide(name, module.path, module.path.size() + 1);
-				else
-					call.put_narrow(name, narrow, narrow.size() + 1);
-				std::vector<uint64_t> arguments{name, module.base};
-				if (walk.base64 && call.pointer_width() == 4)
-					arguments = {name, uint32_t(module.base), module.base >> 32};
-				arguments.insert(arguments.end(), {module.size, call[2]});
-				const auto result = context.call(call[1], arguments);
-				context.allocator.release(name);
-				if (result.stop != NativeStop::returned)
-					throw result;
-				if (!uint32_t(result.value))
-					break;
-			}
-			call.ret(1);
-		});
 	const auto module_at = [module_list](uint64_t handle) -> const PEModule * {
 		for (const auto *module : module_list())
 			if (module->loaded.base() == handle)
@@ -1706,9 +1660,9 @@ void register_process_info_api(ApiRegistry &registry, KernelContext &context)
 		call.write(call[2], info);
 		call.ret(1);
 	});
-	// The file a mapped address of this process comes from, as an NT device path: the image the address lies in.
+	// The file a mapped address of this process comes from, as an NT device path: that of the image or of the view the address lies in.
 	for (const bool wide : {true, false})
-		registry.add(wide ? "GetMappedFileNameW" : "GetMappedFileNameA", 4, [&registry, &modules, is_self, wide](ApiCall &call) {
+		registry.add(wide ? "GetMappedFileNameW" : "GetMappedFileNameA", 4, [&registry, &modules, &context, is_self, wide](ApiCall &call) {
 			if (!is_self(call[0])) {
 				call.fail(5);
 				return;
@@ -1718,15 +1672,17 @@ void register_process_info_api(ApiRegistry &registry, KernelContext &context)
 				if (call[1] >= module->loaded.base() && call[1] - module->loaded.base() < module->image.image_size)
 					base = module->loaded.base();
 			const auto path_of = registry.find("GetModuleFileNameW");
-			if (!base || !path_of) {
-				call.fail(487);
-				return;
+			std::u16string dos;
+			if (base && path_of) {
+				const uint64_t scratch = call.process.map_memory(4096, PROT_READ | PROT_WRITE);
+				ApiCall inner(call.process, call.environment, {base, scratch, 1024});
+				path_of->second(inner);
+				if (inner.result)
+					dos = call.wide(scratch, 1024);
+				call.process.unmap_memory(scratch);
+			} else if (context.viewed_file) {
+				dos = context.viewed_file(call[1]);
 			}
-			const uint64_t scratch = call.process.map_memory(4096, PROT_READ | PROT_WRITE);
-			ApiCall inner(call.process, call.environment, {base, scratch, 1024});
-			path_of->second(inner);
-			const auto dos = inner.result ? call.wide(scratch, 1024) : std::u16string();
-			call.process.unmap_memory(scratch);
 			if (dos.size() < 3 || dos[1] != u':') {
 				call.fail(487);
 				return;

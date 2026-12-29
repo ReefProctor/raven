@@ -11,15 +11,20 @@
 #include "section.h"
 #include "security_attributes.h"
 #include "kernel_context.h"
+#include "file_attributes.h"
 #include "file_objects.h"
 #include "file_security.h"
+#include "file_sharing.h"
 #include "restart.h"
 #include "confine.h"
 #include "sandbox.h"
+#include "status_errors.h"
 #include "text.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <csignal>
 #include <cstring>
 #include <deque>
 #include <dirent.h>
@@ -35,16 +40,44 @@
 #include <termios.h>
 #include <poll.h>
 #include <sys/time.h>
+#include <system_error>
+#include <thread>
 #include <unistd.h>
 
 namespace raven {
 
+FileWindow::~FileWindow()
+{
+	if (base)
+		::munmap(base, length);
+}
+
+const uint8_t *FileWindow::at(int descriptor, uint64_t position, size_t size)
+{
+	if (!base || position < start || position + size > start + length) {
+		if (base)
+			::munmap(std::exchange(base, nullptr), length);
+		start = position & ~(step - 1);
+		if (size > length - step)
+			return nullptr;
+		void *const mapped = ::mmap(nullptr, length, PROT_READ, MAP_SHARED, descriptor, off_t(start));
+		if (mapped == MAP_FAILED)
+			return nullptr;
+		base = static_cast<uint8_t *>(mapped);
+	}
+	return base + (position - start);
+}
+
 FileObject::~FileObject()
 {
+	if (guest_descriptor >= 0)
+		drop_guest_descriptor(guest_descriptor);
 	if (descriptor >= 0)
 		::close(descriptor);
 	if (lock_descriptor >= 0)
 		::close(lock_descriptor);
+	if (share_descriptor >= 0)
+		::close(share_descriptor);
 	if (flags & 0x04000000U) {
 		if (!host_remove(path, directory && !link))
 			app_layer().hide(path);
@@ -116,8 +149,6 @@ bool rename_keeps_links_in_drives(const NativePaths &paths, const std::filesyste
 }
 
 constexpr uint64_t invalid_handle = UINT64_MAX;
-constexpr uint32_t attribute_readonly = 0x1, attribute_hidden = 0x2, attribute_directory = 0x10, attribute_archive = 0x20,
-	attribute_normal = 0x80, attribute_reparse = 0x400;
 
 uint64_t filetime(const timespec &time)
 {
@@ -130,17 +161,23 @@ timespec timespec_from(uint64_t ticks)
 	return {time_t(since_unix / 10000000ULL), long(since_unix % 10000000ULL * 100)};
 }
 
-uint32_t attributes_of(const struct stat &metadata, const std::filesystem::path &path)
+uint32_t attributes_of(const struct stat &metadata, std::string_view name, std::optional<uint32_t> kept)
 {
 	uint32_t attributes = S_ISDIR(metadata.st_mode) ? attribute_directory : attribute_archive;
 	if (S_ISLNK(metadata.st_mode))
 		attributes |= attribute_reparse;
 	if (!(metadata.st_mode & 0222))
 		attributes |= attribute_readonly;
-	const auto name = path.filename().string();
+	if (kept)
+		return attributes | (*kept & (attribute_hidden | attribute_system | (S_ISDIR(metadata.st_mode) ? attribute_readonly : 0)));
 	if (name.size() > 1 && name[0] == '.' && name != "..")
 		attributes |= attribute_hidden;
 	return attributes;
+}
+
+uint32_t attributes_of(const struct stat &metadata, const std::filesystem::path &path)
+{
+	return attributes_of(metadata, path.filename().native(), kept_file_attributes(path));
 }
 
 // What a handle tells of its file's attributes. One opened on a link itself tells the link: a reparse point, a folder when it points to
@@ -157,21 +194,7 @@ uint32_t handle_attributes(const FileObject &file, const struct stat &metadata)
 
 uint32_t error_of(int error, bool missing_parent = false)
 {
-	switch (error) {
-	case ENOENT: return missing_parent ? 3 : 2;
-	case ENOTDIR: return 3;
-	case EACCES: case EPERM: case EROFS: case EISDIR: return 5;
-	case EEXIST: return 80;
-	case ENOTEMPTY: return 145;
-	case ENOSPC: case EDQUOT: return 112;
-	case EMFILE: case ENFILE: return 4;
-	case ENAMETOOLONG: return 206;
-	case EXDEV: return 17;
-	case EBUSY: case ETXTBSY: return 32;
-	case EINVAL: return 87;
-	case EBADF: return 6;
-	default: return 31;
-	}
+	return error == ENOENT && missing_parent ? 3 : windows_error(error);
 }
 
 // Windows wildcard matching: * and ? against a file name, case-insensitively; "*.*" matches every name.
@@ -219,20 +242,27 @@ uint32_t status_from_error(uint32_t error)
 	}
 }
 
-FindObject::Entry entry_of(const std::filesystem::path &path, const std::u16string &name)
+// An entry of a folder. One that lies in `folder`, the descriptor of the folder `inside`, is looked at from there, so the kernel does not
+// walk the whole path again for each.
+FindObject::Entry entry_of(const std::filesystem::path &path, std::u16string name, int folder = -1, const std::filesystem::path &inside = {})
 {
-	FindObject::Entry entry{name, attribute_normal, 0, 0, 0, 0};
+	const std::string_view whole = path.native(), above = inside.native();
+	const bool near = folder >= 0 && whole.size() > above.size() + 1 && whole.starts_with(above) && whole[above.size()] == '/' &&
+		whole.find('/', above.size() + 1) == whole.npos;
+	const char *const place = near ? path.c_str() + above.size() + 1 : path.c_str();
+	const int from = near ? folder : AT_FDCWD;
+	FindObject::Entry entry{std::move(name), attribute_normal, 0, 0, 0, 0};
 	struct stat metadata{};
-	if (::lstat(path.c_str(), &metadata)) {
+	if (::fstatat(from, place, &metadata, AT_SYMLINK_NOFOLLOW)) {
 		metadata = {};
 		return entry;
 	}
 	struct stat target{};
 	const bool link = S_ISLNK(metadata.st_mode);
-	if (link && !::stat(path.c_str(), &target))
+	if (link && !::fstatat(from, place, &target, 0))
 		metadata = target;
 	// A link reports what it points at, marked as the reparse point it is.
-	entry.attributes = attributes_of(metadata, path) | (link ? attribute_reparse : 0);
+	entry.attributes = attributes_of(metadata, whole.substr(whole.rfind('/') + 1), kept_file_attributes(from, place)) | (link ? attribute_reparse : 0);
 	entry.creation = filetime(metadata.st_ctim);
 	entry.access = filetime(metadata.st_atim);
 	entry.write = filetime(metadata.st_mtim);
@@ -240,20 +270,55 @@ FindObject::Entry entry_of(const std::filesystem::path &path, const std::u16stri
 	return entry;
 }
 
-void put32(std::vector<uint8_t> &bytes, size_t at, uint32_t value)
+// The entries of a listing in their order. A long one is looked at by a few threads: each file takes the kernel longer than all the rest.
+std::vector<FindObject::Entry> entries_of(std::vector<NativePaths::Entry> &names, const std::vector<std::pair<std::u16string, size_t>> &order,
+	int folder, const std::filesystem::path &inside)
+{
+	constexpr size_t few = 256, most_threads = 4;
+	std::vector<FindObject::Entry> entries(order.size());
+	std::atomic<size_t> next{0};
+	const auto work = [&] {
+		constexpr size_t piece = 32;
+		for (size_t from; (from = next.fetch_add(piece, std::memory_order_relaxed)) < order.size();)
+			for (size_t at = from; at < std::min(from + piece, order.size()); ++at) {
+				auto &[name, host] = names[order[at].second];
+				entries[at] = entry_of(host, std::move(name), folder, inside);
+			}
+	};
+	const size_t threads = order.size() < few ? 1 : std::min<size_t>(std::thread::hardware_concurrency(), most_threads);
+	std::vector<std::jthread> helpers;
+	if (threads > 1) {
+		// The host's signals are for the threads that wait for them.
+		sigset_t all, before;
+		::sigfillset(&all);
+		::pthread_sigmask(SIG_SETMASK, &all, &before);
+		try {
+			while (helpers.size() + 1 < threads)
+				helpers.emplace_back(work);
+		} catch (const std::system_error &) {
+			// Fewer threads do the same work.
+		}
+		::pthread_sigmask(SIG_SETMASK, &before, nullptr);
+	}
+	work();
+	helpers.clear();
+	return entries;
+}
+
+void put32(std::span<uint8_t> bytes, size_t at, uint32_t value)
 {
 	std::memcpy(bytes.data() + at, &value, 4);
 }
 
-void put64(std::vector<uint8_t> &bytes, size_t at, uint64_t value)
+void put64(std::span<uint8_t> bytes, size_t at, uint64_t value)
 {
 	std::memcpy(bytes.data() + at, &value, 8);
 }
 
 // WIN32_FIND_DATAW is 592 bytes: attributes, three times, size, two reserved words, a 260-character name and a short name.
-std::vector<uint8_t> find_data(const FindObject::Entry &entry)
+void put_find_data(std::span<uint8_t, GuestListing::entry_size> bytes, const FindObject::Entry &entry)
 {
-	std::vector<uint8_t> bytes(592);
+	std::memset(bytes.data(), 0, bytes.size());
 	put32(bytes, 0, entry.attributes);
 	put64(bytes, 4, entry.creation);
 	put64(bytes, 12, entry.access);
@@ -265,7 +330,6 @@ std::vector<uint8_t> find_data(const FindObject::Entry &entry)
 		put32(bytes, 36, 0xa000000cU);
 	const auto name = entry.name.substr(0, 259);
 	std::memcpy(bytes.data() + 44, name.data(), name.size() * 2);
-	return bytes;
 }
 
 std::vector<uint8_t> attribute_data(const FindObject::Entry &entry)
@@ -442,7 +506,7 @@ private:
 // ReadFile and WriteFile of a plain file served beside the turn (ApiCall::alone): a regular file opened for synchronous transfers, no
 // OVERLAPPED, a count to report. Anything else (a pipe, a console, an overlapped handle, an error to report) is served in the turn. The
 // file pointer moves only once the guest holds what was read, so a read that needs the turn after all is served again from where it began.
-static std::shared_ptr<FileObject> plain_file(NativeObjects &objects, ApiCall &call)
+static std::shared_ptr<FileObject> plain_file(NativeObjects &objects, ApiCall &call, uint64_t *length = nullptr)
 {
 	if (call[4] || !call[3] || call.u32(2) > (16U << 20))
 		throw ApiNeedsTurn{};
@@ -450,6 +514,8 @@ static std::shared_ptr<FileObject> plain_file(NativeObjects &objects, ApiCall &c
 	struct stat status{};
 	if (!file || file->directory || (file->flags & 0x40000000U) || ::fstat(file->descriptor, &status) || !S_ISREG(status.st_mode))
 		throw ApiNeedsTurn{};
+	if (length)
+		*length = uint64_t(status.st_size);
 	return file;
 }
 
@@ -509,21 +575,89 @@ static ssize_t serial_take(int descriptor, std::vector<uint8_t> &buffer, size_t 
 	return count;
 }
 
+// Memory a transfer passes through, kept by its host thread: made anew for each it would be cleared and paged in every time, which costs a
+// large transfer more than its copy. A larger piece than programs commonly move is given back when the transfer ends.
+class TransferBuffer {
+public:
+	static constexpr size_t kept = 1 << 20;
+	explicit TransferBuffer(size_t size)
+	{
+		thread_local std::unique_ptr<uint8_t[]> own;
+		if (size > kept)
+			large = std::make_unique_for_overwrite<uint8_t[]>(size);
+		else if (!own)
+			own = std::make_unique_for_overwrite<uint8_t[]>(kept);
+		bytes = size > kept ? large.get() : own.get();
+	}
+	uint8_t *data() const { return bytes; }
+private:
+	std::unique_ptr<uint8_t[]> large;
+	uint8_t *bytes = nullptr;
+};
+
+// Has the guest's own thread read or write a long piece at the file's position, with `transfer` held: the kernel copies the bytes between
+// the file and the program's memory once. What the system call returned; nothing where the thread cannot, or the piece is short.
+static std::optional<int64_t> long_transfer(FileObject &file, ApiCall &call, bool write, uint64_t address, size_t size)
+{
+	constexpr size_t least = 64 << 10;
+	if (size < least)
+		return std::nullopt;
+	if (file.guest_descriptor < 0) {
+		if (!call.process.memory_beside() || call.process.mode() != NativeMode::x64)
+			return std::nullopt;
+		auto &process = call.process;
+		file.guest_descriptor = process.hand_descriptor(file.descriptor);
+		file.drop_guest_descriptor = [&process](int descriptor) {
+			try {
+				process.drop_descriptor(descriptor);
+			} catch (const std::runtime_error &) {
+				// The guest is gone, and its descriptors with it.
+			}
+		};
+	}
+	return call.process.transfer_beside(write, file.guest_descriptor, address, size);
+}
+
 static void read_beside(NativeObjects &objects, ApiCall &call)
 {
-	const auto file = plain_file(objects, call);
+	uint64_t length = 0;
+	const auto file = plain_file(objects, call, &length);
 	if (!file->readable())
 		throw ApiNeedsTurn{};
-	std::vector<uint8_t> buffer(call.u32(2));
+	const size_t size = call.u32(2);
 	std::lock_guard lock(file->transfer);
 	const off_t position = ::lseek(file->descriptor, 0, SEEK_CUR);
 	if (position < 0)
 		throw ApiNeedsTurn{};
-	ssize_t count;
-	do count = ::pread(file->descriptor, buffer.data(), buffer.size(), position); while (count < 0 && errno == EINTR);
-	if (count < 0)
-		throw ApiNeedsTurn{};
-	call.write(call[1], std::span<const uint8_t>(buffer.data(), size_t(count)));
+	size_t count = 0;
+	if (uint64_t(position) < length) {
+		// Both descriptors are of one open file, whose position the read moved.
+		const auto read = long_transfer(*file, call, false, call[1], size_t(std::min<uint64_t>(size, length - uint64_t(position))));
+		count = size_t(std::max<int64_t>(read.value_or(0), 0));
+	}
+	// Below this a copy costs less than the pages of the file mapped for it.
+	constexpr size_t mapped = 32 << 10;
+	if (!count && size >= mapped && uint64_t(position) < length) {
+		const size_t there = size_t(std::min<uint64_t>(size, length - uint64_t(position)));
+		const auto *bytes = there >= mapped ? file->window.at(file->descriptor, uint64_t(position), there) : nullptr;
+		if (bytes && call.process.copy_alone(call[1], bytes, there))
+			count = there;
+	}
+	// The rest, and a read the window could not make, in pieces that stay in the processor's cache between the two copies.
+	constexpr size_t piece = 256 << 10;
+	const TransferBuffer buffer(piece);
+	while (count < size) {
+		const size_t wanted = std::min(piece, size - count);
+		const auto got = ::pread(file->descriptor, buffer.data(), wanted, position + off_t(count));
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got < 0)
+			throw ApiNeedsTurn{};
+		call.write(call[1] + count, std::span<const uint8_t>(buffer.data(), size_t(got)));
+		count += size_t(got);
+		if (size_t(got) < wanted)
+			break;
+	}
 	call.store<uint32_t>(call[3], uint32_t(count));
 	::lseek(file->descriptor, position + off_t(count), SEEK_SET);
 	call.ret(1);
@@ -534,13 +668,25 @@ static void write_beside(NativeObjects &objects, ApiCall &call)
 	const auto file = plain_file(objects, call);
 	if (!file->writable())
 		throw ApiNeedsTurn{};
-	const auto bytes = call.read(call[1], call.u32(2));
+	const size_t size = call.u32(2);
 	// The count is cleared first, as Windows does: once the bytes are written the call cannot be served again, and the count's word is
-	// known to take a store.
-	call.store<uint32_t>(call[3], 0);
-	std::lock_guard lock(file->transfer);
-	ssize_t count;
-	do count = ::write(file->descriptor, bytes.data(), bytes.size()); while (count < 0 && errno == EINTR);
+	// known to take a store. Bytes that hold the count's word are read before it is.
+	const bool apart = call[3] >= call[1] + size || call[3] + 4 <= call[1];
+	std::unique_lock lock(file->transfer, std::defer_lock);
+	ssize_t count = 0;
+	if (apart) {
+		call.store<uint32_t>(call[3], 0);
+		lock.lock();
+		count = long_transfer(*file, call, true, call[1], size).value_or(0);
+	}
+	if (count <= 0) {
+		const TransferBuffer buffer(size);
+		call.read_into(call[1], buffer.data(), size);
+		call.store<uint32_t>(call[3], 0);
+		if (!lock)
+			lock.lock();
+		do count = ::write(file->descriptor, buffer.data(), size); while (count < 0 && errno == EINTR);
+	}
 	if (count < 0)
 		throw ApiNeedsTurn{};
 	try {
@@ -690,7 +836,7 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 	const auto resolve = [&](ApiCall &call, std::u16string_view name) -> std::optional<NativePaths::Resolved> {
 		const auto resolved = paths.resolve(name);
 		if (!resolved)
-			call.set_last_error(name.empty() ? 2 : 123);
+			call.set_last_error(name.empty() ? 3 : 123);
 		else if (resolved->denied) {
 			call.set_last_error(5);
 			return std::nullopt;
@@ -707,6 +853,8 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 		}
 		return resolved;
 	};
+	// No path at all is refused as an empty one: as a folder that is not there.
+	const auto path_at = [](ApiCall &call, size_t index) { return call[index] ? call.wide(call[index]) : std::u16string(); };
 	const auto missing = [&](const NativePaths::Resolved &resolved) { return resolved.parent_exists ? 2U : 3U; };
 	// A relative link's target as Windows finds it: from the folder that really holds the link, with its ".." taken by name, and none
 	// past the drive's root (MS-FSCC 2.1.2.4; "Creating Symbolic Links" on learn.microsoft.com). Kept that way, without "..": the host
@@ -722,9 +870,9 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 	};
 
 	// CreateFileW and CreateFile2 open the same way; each reads its own arguments, the security attributes among them.
-	const auto create_file = [&, resolve, missing](ApiCall &call, const std::u16string &name, uint32_t access, uint32_t disposition, uint32_t flags,
-		uint64_t security) {
-		if (open_pipe_client(context, call, name, access, flags) || open_mailslot(context, call, name, access, flags))
+	const auto create_file = [&, resolve, missing](ApiCall &call, const std::u16string &name, uint32_t access, uint32_t share, uint32_t disposition,
+		uint32_t flags, uint64_t security) {
+		if (open_pipe_client(context, call, name, access, flags, security) || open_mailslot(context, call, name, access, flags))
 			return;
 		call.ret(invalid_handle);
 		if (disposition < 1 || disposition > 5) {
@@ -863,8 +1011,6 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 			mode |= O_CREAT | O_EXCL;
 		} else if (disposition == 2) {
 			mode |= O_CREAT;
-			if (want_write)
-				mode |= O_TRUNC;
 		} else if (disposition == 4) {
 			mode |= O_CREAT;
 		} else if (disposition == 5) {
@@ -876,7 +1022,6 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 				call.set_last_error(missing(*resolved));
 				return;
 			}
-			mode |= O_TRUNC;
 		} else if (!exists) {
 			call.set_last_error(missing(*resolved));
 			return;
@@ -890,17 +1035,31 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 			call.set_last_error(error_of(errno, !resolved->parent_exists));
 			return;
 		}
+		int holder = -1;
+		if (!share_file(descriptor, FileUse::of_access(access, flags), FileUse::of_share(share), holder)) {
+			if (holder >= 0)
+				::close(holder);
+			::close(descriptor);
+			call.set_last_error(32);
+			return;
+		}
 		// CREATE_ALWAYS and OPEN_ALWAYS report an existing file through a successful call with ERROR_ALREADY_EXISTS.
 		call.set_last_error(exists && (disposition == 2 || disposition == 4) ? 183 : 0);
-		if (disposition == 2 && exists && !want_write)
-			::ftruncate(descriptor, 0);
-		if (!exists)
+		// Emptied once it is known that nobody else holds on to it.
+		if ((disposition == 2 || disposition == 5) && exists && ::ftruncate(descriptor, 0))
+			::truncate(resolved->host.c_str(), 0);
+		if (!exists) {
 			keep_created_security(call, paths, name, security);
-		const auto made = objects.add_object(std::make_shared<FileObject>(descriptor, access, false, resolved->host, paths.full(name), flags));
+			if (flags & (attribute_hidden | attribute_system))
+				keep_file_attributes(resolved->host, false, flags);
+		}
+		auto opened = std::make_shared<FileObject>(descriptor, access, false, resolved->host, paths.full(name), flags);
+		opened->share_descriptor = holder;
+		const auto made = objects.add_object(std::move(opened));
 		{ if (!made.status && inheritable_handle(call, security)) objects.set_inherit(made.value, true); call.ret(made.status ? invalid_handle : made.value); }
 	};
 	registry.add("CreateFileW", 7, [create_file](ApiCall &call) {
-		create_file(call, call.wide(call[0]), call.u32(1), call.u32(4), call.u32(5), optional_argument(call, 3));
+		create_file(call, call.wide(call[0]), call.u32(1), call.u32(2), call.u32(4), call.u32(5), optional_argument(call, 3));
 	});
 	// The extended parameters hold the attributes, the flags and the quality-of-service bits that CreateFileW takes in one word, and the
 	// security attributes.
@@ -911,7 +1070,7 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 			flags = call.load<uint32_t>(call[4] + 4) | call.load<uint32_t>(call[4] + 8) | call.load<uint32_t>(call[4] + 12);
 			security = call.pointer_width() == 8 ? call.load<uint64_t>(call[4] + 16) : call.load<uint32_t>(call[4] + 16);
 		}
-		create_file(call, call.wide(call[0]), call.u32(1), call.u32(3), flags, security);
+		create_file(call, call.wide(call[0]), call.u32(1), call.u32(2), call.u32(3), flags, security);
 	});
 	// A file opened again through a handle to it, with its own access, sharing and flags: the new handle names the same file.
 	registry.add("ReOpenFile", 4, [create_file, file_of](ApiCall &call) {
@@ -921,7 +1080,7 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 			call.set_last_error(6);
 			return;
 		}
-		create_file(call, file->dos_path, call.u32(1), 3, call.u32(3), 0);
+		create_file(call, file->dos_path, call.u32(1), call.u32(2), 3, call.u32(3), 0);
 	});
 	// A file by its identifier on the volume a handle lies on. FILE_ID_DESCRIPTOR holds its size, the kind of identifier and, from its
 	// eighth byte, a FileId of 8 bytes or an ExtendedFileId of 16 whose high half is zero here; no file has an ObjectId.
@@ -949,7 +1108,7 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 			call.fail(87, invalid_handle);
 			return;
 		}
-		create_file(call, paths.dos(names[0]), call.u32(2), 3, call.u32(5), call[4]);
+		create_file(call, paths.dos(names[0]), call.u32(2), call.u32(3), 3, call.u32(5), call[4]);
 	});
 	registry.add("ReadFile", 5, [&, resolve, missing, file_of, read_serial](ApiCall &call) {
 		if (call.alone) {
@@ -1220,30 +1379,13 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 				if (!stream) { ::close(descriptor); finish(0xc000009aU); return; }
 				struct CloseDirectory { DIR *stream; ~CloseDirectory() { ::closedir(stream); } } close{stream};
 				auto scan = std::make_shared<FindObject>();
-				for (;;) {
-					errno = 0;
-					const auto *item = ::readdir(stream);
-					if (!item) {
-						if (errno) { finish(0xc0000001U); return; }
-						break;
-					}
-					const auto name = from_utf8(item->d_name);
-					if (!wildcard(pattern, name) || !paths.listed(file->path / item->d_name)) continue;
+				const auto found = paths.entries(file->path, stream, [&](std::u16string_view name) { return wildcard(pattern, name); });
+				if (!found) { finish(0xc0000001U); return; }
+				for (const auto &[name, host] : *found) {
 					struct stat metadata{};
-					// A file an installed program changed is listed as its layer's copy.
-					const auto shown = paths.preferred(file->path / item->d_name);
-					if (shown != file->path / item->d_name ? ::stat(shown.c_str(), &metadata) : ::fstatat(file->descriptor, item->d_name, &metadata, 0)) continue;
-					scan->entries.push_back({name, attributes_of(metadata, item->d_name), filetime(metadata.st_ctim),
-						filetime(metadata.st_atim), filetime(metadata.st_mtim), S_ISDIR(metadata.st_mode) ? 0 : uint64_t(metadata.st_size),
-						uint64_t(metadata.st_blocks) * 512, uint64_t(metadata.st_ino)});
-				}
-				// What the folder holds only in the program's layer, or only in the prefix for a layer's folder.
-				for (const auto &other : paths.other_entries(file->path)) {
-					const auto name = from_utf8(other.filename().string());
-					struct stat metadata{};
-					if (!wildcard(pattern, name) || ::stat(other.c_str(), &metadata))
+					if (::stat(host.c_str(), &metadata))
 						continue;
-					scan->entries.push_back({name, attributes_of(metadata, other), filetime(metadata.st_ctim),
+					scan->entries.push_back({name, attributes_of(metadata, host), filetime(metadata.st_ctim),
 						filetime(metadata.st_atim), filetime(metadata.st_mtim), S_ISDIR(metadata.st_mode) ? 0 : uint64_t(metadata.st_size),
 						uint64_t(metadata.st_blocks) * 512, uint64_t(metadata.st_ino)});
 				}
@@ -1352,6 +1494,13 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 			path = name.substr(12);
 		} else {
 			return 0xc000003bU;
+		}
+		// A name with a zero in it is no file's; its folder is looked for first.
+		if (const size_t zero = path.find(u'\0'); zero != path.npos) {
+			const size_t end = path.rfind(u'\\', zero);
+			const auto folder = context.paths.resolve(path.substr(0, end == path.npos ? 0 : end));
+			std::error_code failure;
+			return folder && std::filesystem::is_directory(folder->host, failure) ? 0xc0000033U : 0xc000003aU;
 		}
 		constexpr uint32_t directory_file = 0x1, write_through = 0x2, sequential_only = 0x4, no_buffering = 0x8, synchronous_alert = 0x10,
 			synchronous_nonalert = 0x20, non_directory_file = 0x40, random_access = 0x800, delete_on_close = 0x1000, open_reparse_point = 0x200000;
@@ -1552,6 +1701,13 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 			call.fail(87);
 			return;
 		}
+		// The last bytes the host can count are where open files leave their marks for one another.
+		if (offset >= uint64_t(file_marks)) {
+			call.ret(1);
+			return;
+		}
+		if (!request.l_len || length > uint64_t(file_marks) - offset)
+			request.l_len = off_t(uint64_t(file_marks) - offset);
 		// An empty range locks nothing and conflicts with nothing.
 		if (!length) {
 			call.ret(1);
@@ -1896,7 +2052,7 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 			// through a handle that may write attributes; a folder keeps its permissions.
 			uint32_t attributes;
 			std::memcpy(&attributes, bytes.data() + 32, 4);
-			const bool flagged = attributes && !file->directory;
+			const bool flagged = attributes != 0;
 			if (flagged && (!paths.changeable(file->path) || !(file->access & (0x100U | 0x40000000U | 0x10000000U)))) {
 				call.fail(5);
 				return;
@@ -1915,7 +2071,9 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 				return;
 			}
 			struct stat metadata{};
-			if (flagged && (::fstat(file->descriptor, &metadata) ||
+			if (flagged)
+				keep_file_attributes(file->path, file->directory, attributes);
+			if (flagged && !file->directory && (::fstat(file->descriptor, &metadata) ||
 					::fchmod(file->descriptor, attributes & attribute_readonly ? metadata.st_mode & 07555 : (metadata.st_mode & 07777) | 0200))) {
 				call.fail(error_of(errno));
 				return;
@@ -2055,13 +2213,7 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 				call.ret(1);
 				return;
 			}
-			uint32_t error = 317;
-			if (const auto translator = registry.find("RtlNtStatusToDosError")) {
-				ApiCall translate(call.process, call.environment, {status});
-				translator->second(translate);
-				error = uint32_t(translate.result);
-			}
-			call.fail(error);
+			call.fail(error_of_status(status));
 			return;
 		}
 		const auto file = file_of(call[0]);
@@ -2187,15 +2339,17 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 			return;
 		}
 		struct stat own{};
-		if (!resolved->exists || paths.status(resolved->host, own, false)) {
+		const auto [folder, place] = paths.place(resolved->host);
+		if (!resolved->exists || ::fstatat(folder, place, &own, AT_SYMLINK_NOFOLLOW)) {
 			call.set_last_error(missing(*resolved));
 			return;
 		}
 		const bool link = S_ISLNK(own.st_mode);
-		if (!link || paths.status(resolved->host, metadata, true))
+		if (!link || ::fstatat(folder, place, &metadata, 0))
 			metadata = own;
 		call.set_last_error(0);
-		call.ret(attributes_of(metadata, resolved->host) | (link ? attribute_reparse : 0));
+		const std::string_view whole = resolved->host.native();
+		call.ret(attributes_of(metadata, whole.substr(whole.rfind('/') + 1), kept_file_attributes(folder, place)) | (link ? attribute_reparse : 0));
 	});
 	registry.add("GetFileAttributesExW", 3, [&, resolve, missing, file_of](ApiCall &call) {
 		const auto name = call.wide(call[0]);
@@ -2224,6 +2378,7 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 		}
 		// The read-only flag of a folder does not stop files being made inside it: the shell sets it on the folders it customizes, so a
 		// folder keeps its permissions.
+		keep_file_attributes(resolved->host, S_ISDIR(metadata.st_mode), call.u32(1));
 		if (S_ISDIR(metadata.st_mode)) {
 			call.ret(1);
 			return;
@@ -2236,8 +2391,8 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 		}
 		call.ret(1);
 	});
-	registry.add("CreateDirectoryW", 2, [&, resolve, resolve_change, missing, file_of](ApiCall &call) {
-		const auto name = call.wide(call[0]);
+	registry.add("CreateDirectoryW", 2, [&, resolve, resolve_change, missing, file_of, path_at](ApiCall &call) {
+		const auto name = path_at(call, 0);
 		// A folder that is there already is ERROR_ALREADY_EXISTS whether or not the program may change it, as on Windows: a program
 		// that makes each folder of a path in turn goes on past the ones it may only read, and nothing was refused.
 		if (const auto seen = resolve(call, name); !seen || seen->exists) {
@@ -2259,8 +2414,8 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 		keep_created_security(call, paths, name, call[1]);
 		call.ret(1);
 	});
-	registry.add("RemoveDirectoryW", 1, [&, resolve, resolve_change, missing, file_of](ApiCall &call) {
-		const auto resolved = resolve_change(call, call.wide(call[0]));
+	registry.add("RemoveDirectoryW", 1, [&, resolve, resolve_change, missing, file_of, path_at](ApiCall &call) {
+		const auto resolved = resolve_change(call, path_at(call, 0));
 		if (!resolved)
 			return;
 		if (const int failure = resolved->exists ? paths.remove(resolved->host, true) : ENOENT) {
@@ -2269,10 +2424,14 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 		}
 		call.ret(1);
 	});
-	registry.add("DeleteFileW", 1, [&, resolve, resolve_change, missing, file_of](ApiCall &call) {
-		const auto resolved = resolve_change(call, call.wide(call[0]));
+	registry.add("DeleteFileW", 1, [&, resolve, resolve_change, missing, file_of, path_at](ApiCall &call) {
+		const auto resolved = resolve_change(call, path_at(call, 0));
 		if (!resolved)
 			return;
+		if (resolved->exists && file_refuses(resolved->host, {.remove = true})) {
+			call.fail(32);
+			return;
+		}
 		if (const int failure = resolved->exists ? paths.remove(resolved->host, false) : ENOENT) {
 			call.fail(failure == EISDIR ? 5 : error_of(failure, !resolved->parent_exists));
 			return;
@@ -2432,6 +2591,10 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 			call.set_last_error(80);
 			return;
 		}
+		if (file_refuses(from.host, {.read = true}) || (to.exists && file_refuses(to.host, {.write = true}))) {
+			call.fail(32);
+			return;
+		}
 		const int source = open_host(from.host, O_RDONLY);
 		if (source < 0) {
 			call.fail(error_of(errno));
@@ -2462,6 +2625,7 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 		if (good) {
 			const timespec times[]{metadata.st_atim, metadata.st_mtim};
 			good = ::futimens(target, times) == 0;
+			copy_file_attributes(from.host, to.host);
 		}
 		const int error = errno;
 		::close(source);
@@ -2524,6 +2688,10 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 			call.set_last_error(183);
 			return;
 		}
+		if (file_refuses(from->host, {.remove = true}) || (to->exists && file_refuses(to->host, {.remove = true}))) {
+			call.fail(32);
+			return;
+		}
 		if (!rename_keeps_links_in_drives(paths, from->host, to->host)) {
 			sandbox().refuse(to->host, "link");
 			call.fail(5);
@@ -2547,17 +2715,26 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 		app_layer().hide(from->host);
 		call.ret(1);
 	});
-	registry.add("MoveFileW", 2, [&, resolve, resolve_change, missing, file_of, copy_file](ApiCall &call) {
-		auto from = resolve_change(call, call.wide(call[0]));
-		auto to = from ? resolve_change(call, call.wide(call[1])) : std::nullopt;
-		if (!from || !to)
+	registry.add("MoveFileW", 2, [&, resolve, resolve_change, missing, file_of, copy_file, path_at](ApiCall &call) {
+		const auto name = path_at(call, 0);
+		const auto seen = resolve(call, name);
+		if (!seen)
 			return;
-		if (!from->exists) {
-			call.set_last_error(missing(*from));
+		// What is not there cannot be moved, whether or not the program may change its folder.
+		if (!seen->exists) {
+			call.set_last_error(missing(*seen));
 			return;
 		}
+		auto from = resolve_change(call, name);
+		auto to = from ? resolve_change(call, path_at(call, 1)) : std::nullopt;
+		if (!from || !to)
+			return;
 		if (to->exists) {
 			call.set_last_error(183);
+			return;
+		}
+		if (file_refuses(from->host, {.remove = true}) || (to->exists && file_refuses(to->host, {.remove = true}))) {
+			call.fail(32);
 			return;
 		}
 		if (!rename_keeps_links_in_drives(paths, from->host, to->host)) {
@@ -2628,8 +2805,9 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 		call.ret(capacity > length ? length : length + 1);
 	});
 	registry.add("SetCurrentDirectoryW", 1, [&, resolve, missing, file_of, copy_file](ApiCall &call) {
-		if (!paths.set_current(call.wide(call[0]))) {
-			call.fail(2);
+		const auto name = call.wide(call[0]);
+		if (!paths.set_current(name)) {
+			call.fail(name.empty() ? 123 : 2);
 			return;
 		}
 		call.ret(1);
@@ -2684,6 +2862,9 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 				text.push_back(u'\\');
 		} else {
 			text = paths.full(name);
+			// A drive the caller names keeps its letter as written.
+			if (!text.empty() && name.size() > 2 && name[1] == u':' && separator(name[2]))
+				text[0] = name[0];
 		}
 		if (text.empty()) {
 			call.fail(123);
@@ -3131,6 +3312,39 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 		if (call[3]) call.store<uint64_t>(call[3], uint64_t(info.f_bfree) * info.f_frsize);
 		call.ret(1);
 	});
+	// GetDiskSpaceInformation(path, information): the disk in clusters, with an HRESULT for an answer.
+	registry.add("GetDiskSpaceInformationW", 2, [&](ApiCall &call) {
+		constexpr uint32_t sector = 512, sectors = 8, no_such_path = 0xd000003aU, no_such_name = 0xd0000034U, wrong_parameter = 0xd000000dU;
+		if (!call[1]) {
+			call.ret(wrong_parameter);
+			return;
+		}
+		const auto name = call[0] ? call.wide(call[0]) : paths.current();
+		if (name.empty()) {
+			call.ret(0x80070000U | 3);
+			return;
+		}
+		const auto resolved = paths.resolve(name);
+		if (!resolved || !resolved->exists) {
+			call.ret(resolved ? no_such_name : no_such_path);
+			return;
+		}
+		struct statvfs info{};
+		if (::statvfs(resolved->host.c_str(), &info)) {
+			call.ret(0x80070000U | error_of(errno));
+			return;
+		}
+		constexpr uint64_t cluster = uint64_t(sector) * sectors;
+		const uint64_t all = uint64_t(info.f_blocks) * info.f_frsize / cluster, left = uint64_t(info.f_bfree) * info.f_frsize / cluster,
+			mine = uint64_t(info.f_bavail) * info.f_frsize / cluster;
+		// The actual room and the caller's, each in all, left and not to be had; what is used; what the system holds back.
+		const std::array<uint64_t, 11> units{all, left, 0, all, mine, 0, all - left, left - mine, 0, 0, 0};
+		for (size_t index = 0; index < units.size(); ++index)
+			call.store<uint64_t>(call[1] + 8 * index, units[index]);
+		call.store<uint32_t>(call[1] + 88, sectors);
+		call.store<uint32_t>(call[1] + 92, sector);
+		call.ret(0);
+	});
 	const auto find_first = [&](ApiCall &call, uint64_t name_argument, uint64_t data_argument) {
 		call.ret(invalid_handle);
 		const auto pattern_text = call.wide(call[name_argument]);
@@ -3154,47 +3368,46 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 		}
 		auto found = std::make_shared<FindObject>();
 		const bool wild = pattern.find_first_of(u"*?<>") != pattern.npos;
-		std::vector<std::u16string> names;
+		std::unique_ptr<DIR, int (*)(DIR *)> listing(nullptr, ::closedir);
+		std::vector<NativePaths::Entry> names;
 		if (wild) {
 			const int listed = open_host(resolved->host, O_RDONLY | O_DIRECTORY);
-			DIR *handle = listed < 0 ? nullptr : ::fdopendir(listed);
-			if (!handle && listed >= 0)
-				::close(listed);
-			if (!handle) {
-				call.set_last_error(error_of(errno));
+			listing.reset(listed < 0 ? nullptr : ::fdopendir(listed));
+			if (!listing) {
+				const int error = errno;
+				if (listed >= 0)
+					::close(listed);
+				call.set_last_error(error_of(error));
 				return;
 			}
-			while (const auto *item = ::readdir(handle)) {
-				const auto name = from_utf8(item->d_name);
-				if (directory.size() <= 3 && (name == u"." || name == u".."))
-					continue;
-				if (wildcard(pattern, name) && paths.listed(resolved->host / item->d_name))
-					names.push_back(name);
-			}
-			::closedir(handle);
-			for (const auto &other : paths.other_entries(resolved->host))
-				if (wildcard(pattern, from_utf8(other.filename().string())))
-					names.push_back(from_utf8(other.filename().string()));
+			auto listed_names = paths.entries(resolved->host, listing.get(), [&](std::u16string_view name) {
+				return (directory.size() > 3 || (name != u"." && name != u"..")) && wildcard(pattern, name);
+			});
+			if (listed_names)
+				names = std::move(*listed_names);
 		} else {
 			const auto target = paths.resolve(path);
 			if (target && target->exists)
-				names.push_back(from_utf8(target->host.filename().string()));
+				names.push_back({from_utf8(target->host.filename().string()), target->host});
 		}
-		std::sort(names.begin(), names.end(), [](const auto &a, const auto &b) { return compare_fold(a, b) < 0; });
-		for (const auto &name : names) {
-			// A name only the other side of the program's layer holds is read there.
-			auto host = paths.preferred(resolved->host / to_utf8(name));
-			std::error_code error;
-			if (!std::filesystem::exists(std::filesystem::symlink_status(host, error)))
-				if (const auto other = paths.resolve(directory + u"\\" + name))
-					host = other->host;
-			found->entries.push_back(entry_of(host, name));
+		// Sorted by their upper-case spelling, made once for each name rather than at each comparison.
+		std::vector<std::pair<std::u16string, size_t>> order;
+		order.reserve(names.size());
+		for (const auto &[name, host] : names) {
+			auto folded = name;
+			for (auto &character : folded)
+				character = upper_case(character);
+			order.emplace_back(std::move(folded), order.size());
 		}
+		std::sort(order.begin(), order.end());
+		found->entries = entries_of(names, order, listing ? ::dirfd(listing.get()) : -1, resolved->host);
 		if (found->entries.empty()) {
 			call.set_last_error(wild ? 2 : (paths.resolve(path) && paths.resolve(path)->parent_exists ? 2 : 3));
 			return;
 		}
-		call.write(call[data_argument], find_data(found->entries[0]));
+		std::array<uint8_t, GuestListing::entry_size> first;
+		put_find_data(first, found->entries[0]);
+		call.write(call[data_argument], first);
 		found->next = 1;
 		// Search handles take no security attributes; the fourth argument of FindFirstFileExW is the search operation.
 		const auto made = objects.add_object(found);
@@ -3210,17 +3423,40 @@ void register_file_api(ApiRegistry &registry, KernelContext &context)
 		find_first(call, 0, 2);
 	});
 	registry.add("FindNextFileW", 2, [&, resolve, missing, file_of, copy_file, find_first](ApiCall &call) {
-		const auto found = objects.object_as<FindObject>(call[0]);
+		const auto found = call.alone ? std::dynamic_pointer_cast<FindObject>(objects.object_alone(call[0], 0)) : objects.object_as<FindObject>(call[0]);
+		if (!found && call.alone)
+			throw ApiNeedsTurn{};
 		if (!found) {
 			call.fail(6);
 			return;
+		}
+		std::lock_guard taking(found->taking);
+		// The entries the guest took itself since the last call come first.
+		const bool more = bool(found->lent);
+		if (uint32_t count = 0; found->lent) {
+			const bool whole = found->lent->taken(count);
+			found->next += count;
+			if (!whole)
+				found->lent.reset();
 		}
 		if (found->next >= found->entries.size()) {
 			call.fail(18);
 			return;
 		}
-		call.write(call[1], find_data(found->entries[found->next++]));
+		std::array<uint8_t, GuestListing::entry_size> entry;
+		put_find_data(entry, found->entries[found->next]);
+		call.write(call[1], entry);
+		++found->next;
 		call.ret(1);
+		// The next ones are laid out for the guest: a few for a program that may stop at one of the first, then as many as fit.
+		const size_t left = std::min(found->entries.size() - found->next, more ? GuestListing::capacity : size_t(16));
+		if (!left || (!more && !(found->lent = GuestListing::open(call.process, call[0]))) || !found->lent)
+			return;
+		for (size_t at = 0; at < left; ++at)
+			put_find_data(std::span<uint8_t, GuestListing::entry_size>(found->lent->entries() + at * GuestListing::entry_size,
+				GuestListing::entry_size), found->entries[found->next + at]);
+		found->lent->offer(uint32_t(left));
+		GuestListing::join(call.process);
 	});
 	registry.add("FindClose", 1, [&, resolve, missing, file_of, copy_file, find_first](ApiCall &call) {
 		if (!objects.object_as<FindObject>(call[0]) && !is_name_search(objects, call[0])) {

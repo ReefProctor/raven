@@ -3,10 +3,16 @@
 #include "peparse/peparse.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <initializer_list>
+#include <iterator>
+#include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace raven {
@@ -35,10 +41,64 @@ struct PEImport {
 	uint32_t iat_address;
 };
 
+// The names of one export, in order, as they stand in the bytes of its file, which must outlive them. Almost every export has one, so
+// the first is held in place.
+class ExportNames {
+public:
+	class iterator {
+	public:
+		using iterator_category = std::forward_iterator_tag;
+		using value_type = std::string_view;
+		using difference_type = std::ptrdiff_t;
+		using pointer = const std::string_view *;
+		using reference = const std::string_view &;
+		iterator() = default;
+		iterator(const ExportNames &names, size_t index) : names(&names), index(index) {}
+		reference operator*() const { return (*names)[index]; }
+		pointer operator->() const { return &(*names)[index]; }
+		iterator &operator++() { ++index; return *this; }
+		iterator operator++(int) { auto before = *this; ++index; return before; }
+		bool operator==(const iterator &other) const = default;
+	private:
+		const ExportNames *names = nullptr;
+		size_t index = 0;
+	};
+	ExportNames() = default;
+	ExportNames(std::initializer_list<std::string_view> names)
+	{
+		for (const auto name : names)
+			add(name);
+	}
+	void add(std::string_view name)
+	{
+		if (count++)
+			others.emplace_back(name);
+		else
+			first = name;
+	}
+	size_t size() const { return count; }
+	bool empty() const { return !count; }
+	const std::string_view &operator[](size_t index) const { return index ? others[index - 1] : first; }
+	const std::string_view &front() const { return first; }
+	const std::string_view &at(size_t index) const
+	{
+		if (index >= count)
+			throw std::out_of_range("a PE export has fewer names");
+		return (*this)[index];
+	}
+	iterator begin() const { return {*this, 0}; }
+	iterator end() const { return {*this, count}; }
+
+private:
+	std::string_view first;
+	std::vector<std::string_view> others;
+	size_t count = 0;
+};
+
 struct PEExport {
 	uint32_t ordinal;
 	uint32_t address;
-	std::vector<std::string> names;
+	ExportNames names;
 	std::string forwarder;
 };
 
@@ -65,8 +125,10 @@ public:
 	// entry, is the runtime's to check rather than the loader's to bind.
 	bool il_only() const;
 	std::vector<PEDelayImport> delay_imports() const;
-	std::vector<PEExport> exports() const;
-	std::vector<PEResource> resources() const;
+	// The exports, and with `named` every name in byte order beside the place of its export, viewed in the image's bytes.
+	std::vector<PEExport> exports(std::vector<std::pair<std::string_view, uint32_t>> *named = nullptr) const;
+	// Of one type alone, with the rest of the tree left unread, when a type is given.
+	std::vector<PEResource> resources(std::optional<uint32_t> type = std::nullopt) const;
 
 	bool is_64;
 	uint16_t machine;
